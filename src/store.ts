@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomToken, tokenHash } from './tokens.ts';
 
 export interface Connection {
@@ -34,7 +35,7 @@ export async function query<Row extends Record<string, unknown>>(database: Datab
   }
 }
 
-async function transaction<T>(database: Database, work: (connection: Connection) => Promise<T>): Promise<T> {
+export async function transaction<T>(database: Database, work: (connection: Connection) => Promise<T>): Promise<T> {
   const connection = await database.connect();
   let unusable: Error | undefined;
   try {
@@ -73,7 +74,7 @@ export function createOrganization(database: Database, userId: string, name: str
   });
 }
 
-async function requireMembership(connection: Connection, userId: string, orgId: string) {
+export async function requireMembership(connection: Connection, userId: string, orgId: string) {
   const { rows: [membership] } = await connection.query<{ role: string }>(
     'SELECT role FROM memberships WHERE organization_id = $1 AND user_id = $2 FOR SHARE',
     [orgId, userId],
@@ -196,8 +197,93 @@ type ProjectAction =
   | { kind: 'read'; projectId: string }
   | { kind: 'create'; name: string; description: string };
 
-export function accessProjects(database: Database, userId: string, orgId: string, action: ProjectAction) {
-  return transaction(database, async (connection) => {
+export const freeProjectLimit = 3;
+export const proProjectLimit = 25;
+
+const billingAdmissions = new WeakMap<Database, { active: number; waiting: Array<() => void> }>();
+class OrganizationBusy extends Error {}
+
+function billingDeadlineError() {
+  return new HttpError(503, 'Organization billing is busy. Please retry.');
+}
+
+function remainingBillingTime(deadline: number) {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw billingDeadlineError();
+  return remaining;
+}
+
+async function admitBilling<T>(database: Database, deadline: number, work: () => Promise<T>) {
+  const remaining = remainingBillingTime(deadline);
+  let admission = billingAdmissions.get(database);
+  if (!admission) {
+    admission = { active: 0, waiting: [] };
+    billingAdmissions.set(database, admission);
+  }
+  const { waiting } = admission;
+  if (admission.active >= 2) {
+    if (waiting.length >= 32) throw new HttpError(503, 'Billing is busy. Please retry.');
+    await new Promise<void>((resolve, reject) => {
+      const resume = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(resume), 1);
+        reject(billingDeadlineError());
+      }, Math.ceil(remaining));
+      waiting.push(resume);
+    });
+  } else {
+    admission.active++;
+  }
+  try {
+    return await work();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else admission.active--;
+  }
+}
+
+export async function billingTransaction<T>(database: Database, work: (connection: Connection, deadline: number) => Promise<T>) {
+  // A failed NOWAIT acquisition has rolled back and released its connection before retrying.
+  const deadline = performance.now() + 1_000;
+  const billingDatabase: Database = {
+    async connect() {
+      remainingBillingTime(deadline);
+      const connection = await database.connect();
+      if (performance.now() < deadline) return connection;
+      connection.release();
+      throw billingDeadlineError();
+    },
+  };
+  for (;;) {
+    try {
+      return await admitBilling(database, deadline, () => transaction(billingDatabase, (connection) => {
+        remainingBillingTime(deadline);
+        return work(connection, deadline);
+      }));
+    } catch (error) {
+      if (!(error instanceof OrganizationBusy)) throw error;
+      await delay(Math.min(25, remainingBillingTime(deadline)));
+    }
+  }
+}
+
+export async function lockOrganization(connection: Connection, orgId: string, deadline: number) {
+  remainingBillingTime(deadline);
+  try {
+    await connection.query('SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE NOWAIT', [orgId]);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '55P03') throw new OrganizationBusy();
+    throw error;
+  }
+}
+
+export function accessProjects(database: Database, userId: string, orgId: string, action: ProjectAction,
+  hasPro: (connection: Connection, orgId: string) => Promise<boolean>) {
+  const work = async (connection: Connection, deadline: number) => {
     const membership = await requireMembership(connection, userId, orgId);
 
     switch (action.kind) {
@@ -220,6 +306,13 @@ export function accessProjects(database: Database, userId: string, orgId: string
         if (membership.role !== 'owner' && membership.role !== 'admin') {
           throw new HttpError(403, 'Project creation requires an owner or admin');
         }
+        await lockOrganization(connection, orgId, deadline);
+        const { rows: [{ count }] } = await connection.query<{ count: number }>(
+          'SELECT count(*)::integer AS count FROM projects WHERE organization_id = $1', [orgId],
+        );
+        if (count >= proProjectLimit || (count >= freeProjectLimit && !await hasPro(connection, orgId))) {
+          throw new HttpError(409, 'Organization project limit reached');
+        }
         const { rows: [project] } = await connection.query(
           `INSERT INTO projects (organization_id, name, description) VALUES ($1, $2, $3)
            RETURNING id, organization_id, name, description`,
@@ -228,5 +321,8 @@ export function accessProjects(database: Database, userId: string, orgId: string
         return project;
       }
     }
-  });
+  };
+  return action.kind === 'create'
+    ? billingTransaction(database, work)
+    : transaction(database, (connection) => work(connection, Infinity));
 }

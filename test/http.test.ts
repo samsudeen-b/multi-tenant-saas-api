@@ -1,11 +1,117 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { startApi } from './client.ts';
 import type { Connection } from '../src/store.ts';
+import { createStripeBilling } from '../src/stripe.ts';
+import { signedStripeRequest, stripeEvent, stripeFixture } from './stripe.ts';
 
 const newToken = () => randomBytes(32).toString('base64url');
 const digest = (token: string) => createHash('sha256').update(token).digest('hex');
+
+test('Stripe webhook verifies the raw bytes and rejects stale or live signatures before PostgreSQL', async (t) => {
+  const { stripe } = stripeFixture(randomUUID());
+  assert.throws(() => createStripeBilling({ STRIPE_SECRET_KEY: 'sk_live_fixture' }), /test secret key/);
+  const written: string[] = [];
+  const connection: Connection = {
+    async query<Row extends Record<string, unknown>>(sql: string, values?: string[]) {
+      if (sql.startsWith('INSERT INTO stripe_processed_events')) written.push(values![0]);
+      else assert.match(sql, /^(BEGIN|COMMIT)$/);
+      return { rows: [] as Row[] };
+    },
+    release() {},
+  };
+  const stagingReleaseId = `${'a'.repeat(40)}.Release1`;
+  const api = await startApi({ async connect() { return connection; } }, { authRateLimiter: async () => 0, stripe, stagingReleaseId });
+  t.after(api.close);
+  const path = '/v1/billing/stripe/webhook';
+  const payload = stripeEvent('evt_unhandled', 'customer.created').replace('"active"', '"é"');
+  const signed = signedStripeRequest(payload);
+  assert.equal((await api.fetch(path, { ...signed, body: JSON.stringify(JSON.parse(payload)) })).status, 400);
+  assert.equal((await api.fetch(path, signedStripeRequest(payload, Math.floor(Date.now() / 1000) - 301))).status, 400);
+  assert.equal((await api.fetch(path, signedStripeRequest(stripeEvent('evt_live', 'invoice.paid', 'active', true)))).status, 400);
+  assert.equal((await api.fetch(path, signedStripeRequest('{'))).status, 400);
+  const unsigned = await api.fetch(path, { ...signed, headers: {} });
+  assert.equal(unsigned.status, 400);
+  assert.equal(unsigned.headers.get('x-staging-release'), stagingReleaseId);
+  assert.equal(unsigned.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(written, []);
+  const success = await api.fetch(path, signed);
+  assert.equal(success.status, 204);
+  assert.equal(success.headers.get('x-staging-release'), null);
+  assert.equal(await success.text(), '');
+  assert.deepEqual(written, ['evt_unhandled']);
+});
+
+test('billing checks tenant membership and owner role before calling Stripe', async (t) => {
+  const orgId = randomUUID();
+  const userId = randomUUID();
+  const token = newToken();
+  const { stripe, fixture } = stripeFixture(orgId);
+  let role = 'admin';
+  const connection: Connection = {
+    async query<Row extends Record<string, unknown>>(sql: string, values?: string[]) {
+      const rows = sql.startsWith('SELECT user_id') ? [{ user_id: userId }] :
+        sql.startsWith('SELECT role') && values?.[0] === orgId ? [{ role }] : [];
+      assert.match(sql, /^(SELECT (user_id|role|id FROM organizations|stripe_customer_id)|BEGIN|COMMIT|ROLLBACK)/);
+      return { rows: rows as unknown as Row[] };
+    },
+    release() {},
+  };
+  const api = await startApi({ async connect() { return connection; } }, { authRateLimiter: async () => 0, stripe });
+  t.after(api.close);
+  for (const [method, suffix] of [['GET', ''], ['POST', '/checkout']]) {
+    const path = `/organizations/${orgId}/billing${suffix}`;
+    assert.equal((await api.request(undefined, path, method)).status, 401);
+    assert.equal((await api.request(token, `/organizations/${randomUUID()}/billing${suffix}`, method)).status, 404);
+    assert.equal((await api.request(token, path, method)).status, 403);
+  }
+  role = 'owner';
+  const status = await api.fetch(`/v1/organizations/${orgId}/billing`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(status.status, 200);
+  assert.equal(status.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await status.json(), { plan: 'free', subscription_status: 'none', project_limit: 3 });
+  assert.equal(fixture.customerCreates + fixture.subscriptionReads, 0);
+});
+
+test('billing rechecks its deadline after checkout and before locking the organization', async (t) => {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const { stripe, fixture } = stripeFixture(orgId);
+  for (const slowStep of ['checkout', 'membership']) {
+    await t.test(slowStep, async (t) => {
+      const statements: string[] = [];
+      let checkouts = 0;
+      let checkedOut = 0;
+      const api = await startApi({
+        async connect() {
+          if (++checkouts === 2 && slowStep === 'checkout') await delay(1_050);
+          checkedOut++;
+          return {
+            async query<Row extends Record<string, unknown>>(sql: string) {
+              statements.push(sql);
+              if (sql.startsWith('SELECT role') && slowStep === 'membership') await delay(1_050);
+              const rows = sql.startsWith('SELECT user_id') ? [{ user_id: userId }] :
+                sql.startsWith('SELECT role') ? [{ role: 'owner' }] : [];
+              return { rows: rows as unknown as Row[] };
+            },
+            release() { checkedOut--; },
+          };
+        },
+      }, { authRateLimiter: async () => 0, stripe });
+      t.after(api.close);
+
+      assert.equal((await api.request(newToken(), `/v1/organizations/${orgId}/billing`)).status, 503);
+      assert.equal(checkouts, 2);
+      assert.equal(checkedOut, 0);
+      assert.equal(statements.includes('BEGIN'), slowStep === 'membership');
+      assert.equal(statements.includes('ROLLBACK'), slowStep === 'membership');
+      assert.ok(!statements.some((sql) => sql.includes('NOWAIT')));
+      assert.equal(fixture.subscriptionReads, 0);
+    });
+  }
+});
 
 test('protected routes validate credentials and reject tenant overrides before project queries', async (t) => {
   const checkedHashes: string[] = [];

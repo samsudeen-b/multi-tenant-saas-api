@@ -11,7 +11,8 @@
     {"name": "Organizations"},
     {"name": "Invitations"},
     {"name": "Memberships"},
-    {"name": "Projects"}
+    {"name": "Projects"},
+    {"name": "Billing"}
   ],
   "paths": {
     "/v1/auth/register": {
@@ -373,13 +374,85 @@
         }
       }
     },
+    "/v1/organizations/{orgId}/billing/checkout": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}],
+      "post": {
+        "operationId": "createCheckout",
+        "tags": ["Billing"],
+        "summary": "Start Stripe test Checkout for Pro",
+        "description": "Requires the current organization owner. Send an empty request. Checkout uses the configured monthly Price and can reuse an open session. Returning from Checkout has no effect on access.",
+        "responses": {
+          "200": {
+            "description": "A hosted Stripe test Checkout URL.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Checkout"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/OrganizationNotFound"},
+          "409": {
+            "description": "The organization has an ongoing subscription or the current Checkout attempt cannot be used.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "503": {"$ref": "#/components/responses/BillingUnavailable"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/billing": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}],
+      "get": {
+        "operationId": "readBilling",
+        "tags": ["Billing"],
+        "summary": "Read organization billing status",
+        "description": "Requires the current organization owner. Pro requires a verified active subscription for the configured Price, a paid latest invoice, and a current billing period.",
+        "responses": {
+          "200": {
+            "description": "Current effective plan, subscription status, and project limit.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BillingStatus"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/OrganizationNotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "503": {"$ref": "#/components/responses/BillingUnavailable"}
+        }
+      }
+    },
+    "/v1/billing/stripe/webhook": {
+      "post": {
+        "operationId": "stripeWebhook",
+        "tags": ["Billing"],
+        "summary": "Receive signed Stripe test events",
+        "description": "The Stripe-Signature header authenticates the raw request body. Successfully processed, duplicate, and unhandled test events receive 204. Transient errors can be retried with the same event ID.",
+        "security": [],
+        "parameters": [{"in": "header", "name": "Stripe-Signature", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "required": ["id", "type", "livemode", "data"]}}}
+        },
+        "responses": {
+          "204": {"description": "Test event acknowledged."},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "413": {
+            "description": "The raw webhook body exceeds 262,144 bytes.",
+            "headers": {"Connection": {"$ref": "#/components/headers/CloseConnection"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "503": {"$ref": "#/components/responses/BillingUnavailable"}
+        }
+      }
+    },
     "/v1/organizations/{orgId}/projects": {
       "parameters": [{"$ref": "#/components/parameters/OrgId"}],
       "post": {
         "operationId": "createProject",
         "tags": ["Projects"],
         "summary": "Create a project",
-        "description": "Requires the current owner or an admin of the organization.",
+        "description": "Requires the current owner or an admin. The organization limit is 3 projects on Free and 25 on Pro. Creating projects above the free limit requires current Stripe verification.",
         "requestBody": {
           "required": true,
           "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProjectInput"}}}
@@ -393,9 +466,14 @@
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/OrganizationNotFound"},
+          "409": {
+            "description": "The organization is at or above its project limit.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
           "413": {"$ref": "#/components/responses/BodyTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
-          "500": {"$ref": "#/components/responses/InternalError"}
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "503": {"$ref": "#/components/responses/BillingUnavailable"}
         }
       },
       "get": {
@@ -613,6 +691,22 @@
           }
         }
       },
+      "Checkout": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url"],
+        "properties": {"url": {"type": "string", "format": "uri"}}
+      },
+      "BillingStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["plan", "subscription_status", "project_limit"],
+        "properties": {
+          "plan": {"enum": ["free", "pro"]},
+          "subscription_status": {"enum": ["none", "incomplete", "incomplete_expired", "trialing", "active", "past_due", "canceled", "unpaid", "paused"]},
+          "project_limit": {"enum": [3, 25]}
+        }
+      },
       "Project": {
         "type": "object",
         "additionalProperties": false,
@@ -626,6 +720,11 @@
       }
     },
     "responses": {
+      "BillingUnavailable": {
+        "description": "Stripe billing is disabled or current test-mode billing data could not be verified.",
+        "headers": {"Retry-After": {"$ref": "#/components/headers/RetryAfter"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
       "AuthRateLimited": {
         "description": "The client IP has used its attempt budget for this authentication operation.",
         "headers": {

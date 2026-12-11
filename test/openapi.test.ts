@@ -76,9 +76,10 @@ test('OpenAPI documents every implemented operation and its authentication bound
       assert.equal(parameter.schema.format, 'uuid');
     }
 
-    const isPublic = template.startsWith('/auth/');
+    const isAuth = template.startsWith('/auth/');
+    const isPublic = isAuth || operationId === 'stripeWebhook';
     assert.deepEqual(operation.security ?? spec.security, isPublic ? [] : spec.security);
-    if (isPublic) {
+    if (isAuth) {
       const limited = operation.responses['429'];
       assert.ok(limited && '$ref' in limited);
       const { content, headers } = resolve<ResponseDescription>(limited);
@@ -124,6 +125,8 @@ test('OpenAPI field constraints agree with the versioned API at validation bound
       else if (sql.startsWith('SELECT id FROM users')) rows = [{ id: userId }];
       else if (sql.startsWith('INSERT INTO organizations')) rows = [{ id: orgId, name: values[0] }];
       else if (sql.startsWith('SELECT role FROM memberships')) rows = [{ role: 'owner' }];
+      else if (sql.startsWith('SELECT id FROM organizations')) rows = [{ id: orgId }];
+      else if (sql.startsWith('SELECT count(*)')) rows = [{ count: 0 }];
       else if (sql.startsWith('INSERT INTO projects')) {
         rows = [{ id: projectId, organization_id: values[0], name: values[1], description: values[2] }];
       } else {

@@ -6,8 +6,8 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node src/server.ts",
-    "test": "node --test test/http.test.ts test/openapi.test.ts",
-    "test:postgres": "node --test test/postgres.test.ts",
+    "test": "node --test test/http.test.ts test/openapi.test.ts test/startup.test.ts",
+    "test:postgres": "node --test test/postgres.test.ts test/staging-schema.test.ts",
     "test:redis": "node --test test/redis.test.ts",
     "typecheck": "tsc --noEmit"
   },

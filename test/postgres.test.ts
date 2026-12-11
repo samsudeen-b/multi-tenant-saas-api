@@ -8,8 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { deleteExpiredInvitations, deleteExpiredTokens, expiredTokenBatchSize } from '../src/session-cleanup.ts';
-import { createOrganization } from '../src/store.ts';
+import { billingTransaction, createOrganization } from '../src/store.ts';
+import type { Connection, Database } from '../src/store.ts';
 import { startApi } from './client.ts';
+import { checkoutUrl, customerId, signedStripeRequest, stripeEvent, stripeFixture, subscriptionId } from './stripe.ts';
 
 test('PostgreSQL authentication, schema safeguards, and tenant isolation through HTTP', async (t) => {
   const connectionString = process.env.TEST_DATABASE_URL;
@@ -330,15 +332,18 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
   });
 
   await t.test('only owners invite registered users and only the addressed account can accept in the issuing tenant', async () => {
+    const organization = await createOrganization(database, ownerA, 'Invitation verification');
+    const invitationOrg = organization.id;
+    await asUser(ownerA, insertMembership, [invitationOrg, shared, 'member']);
     const email = 'invited-admin@example.test';
     const invitee = await registerAndLogin(email);
-    assert.equal((await invite(tokenB, orgA, email, 'admin')).status, 404);
-    assert.equal((await invite(sharedToken, orgA, email, 'admin')).status, 403);
-    assert.equal((await invite(tokenA, orgA, 'unregistered@example.test', 'admin')).status, 404);
-    assert.equal((await invite(tokenA, orgA, 'a@example.test', 'admin')).status, 409);
-    assert.equal((await invite(tokenA, orgA, email, 'owner')).status, 400);
+    assert.equal((await invite(tokenB, invitationOrg, email, 'admin')).status, 404);
+    assert.equal((await invite(sharedToken, invitationOrg, email, 'admin')).status, 403);
+    assert.equal((await invite(tokenA, invitationOrg, 'unregistered@example.test', 'admin')).status, 404);
+    assert.equal((await invite(tokenA, invitationOrg, 'a@example.test', 'admin')).status, 409);
+    assert.equal((await invite(tokenA, invitationOrg, email, 'owner')).status, 400);
 
-    const result = await invite(tokenA, orgA, ' Invited-Admin@Example.test ', 'admin');
+    const result = await invite(tokenA, invitationOrg, ' Invited-Admin@Example.test ', 'admin');
     assert.equal(result.status, 201);
     const { token, expires_at } = result.body;
     assert.match(token, /^[A-Za-z0-9_-]{43}$/);
@@ -348,24 +353,24 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
              expires_at BETWEEN clock_timestamp() + interval '23 hours' AND clock_timestamp() + interval '24 hours' AS valid_expiry
       FROM organization_invitations`);
     assert.deepEqual(stored, {
-      token_hash: hash, organization_id: orgA, invitee_user_id: invitee.id, email, role: 'admin',
+      token_hash: hash, organization_id: invitationOrg, invitee_user_id: invitee.id, email, role: 'admin',
       invited_by: ownerA, expires_at: new Date(expires_at), valid_expiry: true,
     });
 
-    assert.equal((await api.request(invitee.token, projects(orgA))).status, 404);
-    assert.equal((await api.request(invitee.token, projects(orgA), 'POST', { name: 'Before accepting' })).status, 404);
-    assert.deepEqual(await accept(tokenB, orgA, token), unavailable);
+    assert.equal((await api.request(invitee.token, projects(invitationOrg))).status, 404);
+    assert.equal((await api.request(invitee.token, projects(invitationOrg), 'POST', { name: 'Before accepting' })).status, 404);
+    assert.deepEqual(await accept(tokenB, invitationOrg, token), unavailable);
     assert.deepEqual(await accept(invitee.token, orgB, token), unavailable);
     await database.query('UPDATE users SET email = $1 WHERE id = $2', ['renamed@example.test', invitee.id]);
-    assert.deepEqual(await accept(invitee.token, orgA, token), unavailable);
+    assert.deepEqual(await accept(invitee.token, invitationOrg, token), unavailable);
     await database.query('UPDATE users SET email = $1 WHERE id = $2', [email, invitee.id]);
-    assert.deepEqual(await accept(invitee.token, orgA, token), {
-      status: 200, body: { organization_id: orgA, user_id: invitee.id, role: 'admin' },
+    assert.deepEqual(await accept(invitee.token, invitationOrg, token), {
+      status: 200, body: { organization_id: invitationOrg, user_id: invitee.id, role: 'admin' },
     });
-    assert.deepEqual(await accept(invitee.token, orgA, token), unavailable);
-    assert.equal((await api.request(invitee.token, projects(orgA), 'POST', { name: 'Accepted admin project' })).status, 201);
+    assert.deepEqual(await accept(invitee.token, invitationOrg, token), unavailable);
+    assert.equal((await api.request(invitee.token, projects(invitationOrg), 'POST', { name: 'Accepted admin project' })).status, 201);
     assert.equal((await api.request(invitee.token, projects(orgB))).status, 404);
-    assert.equal((await invite(invitee.token, orgA, 'b@example.test', 'member')).status, 403);
+    assert.equal((await invite(invitee.token, invitationOrg, 'b@example.test', 'member')).status, 403);
     assert.deepEqual((await database.query('SELECT token_hash FROM organization_invitations WHERE token_hash = $1', [hash])).rows, []);
   });
 
@@ -472,6 +477,301 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
     ]);
     assert.deepEqual((await database.query('SELECT organization_id, role FROM memberships WHERE user_id = $1',
       [invitee.id])).rows, [{ organization_id: orgB, role: 'member' }]);
+  });
+
+  await t.test('billing reconciles signed events and enforces project limits across API instances', { timeout: 20_000 }, async (t) => {
+    const owner = await registerAndLogin('billing-owner@example.test');
+    const outsider = await registerAndLogin('billing-outsider@example.test');
+    const org = await api.request<{ id: string }>(owner.token, orgs, 'POST', { name: 'Billing test' });
+    const otherOrg = await api.request<{ id: string }>(outsider.token, orgs, 'POST', { name: 'Other billing tenant' });
+    assert.equal(org.status, 201);
+    assert.equal(otherOrg.status, 201);
+    const orgId = org.body.id;
+    const path = `/v1/organizations/${orgId}/billing`;
+    const { stripe, fixture } = stripeFixture(orgId);
+    const options = { authRateLimiter: async () => 0, stripe };
+    const first = await startApi(database, options);
+    const second = await startApi(database, options);
+    t.after(first.close);
+    t.after(second.close);
+    const status = () => first.request(owner.token, path);
+    const checkout = (server = first) => server.request(owner.token, `${path}/checkout`, 'POST');
+    const addProject = (server = first) => server.request(owner.token, `/v1/organizations/${orgId}/projects`, 'POST', { name: 'Billing project' });
+    const delivery = (body: string, server = first) => server.fetch('/v1/billing/stripe/webhook', signedStripeRequest(body));
+    const sendEvent = (id: string, type: string, status?: string) => delivery(stripeEvent(id, type, status));
+
+    assert.equal((await first.request(outsider.token, path)).status, 404);
+    assert.equal((await second.request(outsider.token, `${path}/checkout`, 'POST')).status, 404);
+    assert.deepEqual(await second.request(outsider.token, `/v1/organizations/${otherOrg.body.id}/billing`), {
+      status: 200, body: { plan: 'free', subscription_status: 'none', project_limit: 3 },
+    });
+    assert.equal(fixture.customerCreates, 0);
+    assert.deepEqual(await status(), { status: 200, body: { plan: 'free', subscription_status: 'none', project_limit: 3 } });
+    const freeCreations = await Promise.all(Array.from({ length: 5 }, (_, index) => addProject(index % 2 ? first : second)));
+    assert.deepEqual(freeCreations.map(({ status }) => status).sort(), [201, 201, 201, 409, 409]);
+
+    fixture.failNextCheckout = true;
+    assert.equal((await checkout()).status, 503);
+    const sessions = await Promise.all([checkout(), checkout(second)]);
+    assert.deepEqual(sessions, Array(2).fill({ status: 200, body: { url: checkoutUrl } }));
+    assert.equal(fixture.customerCreates, 1);
+    assert.equal(fixture.checkoutPosts, 2);
+    assert.equal(fixture.checkoutKeys.size, 1);
+    const billing = () => database.query(`SELECT stripe_customer_id, stripe_subscription_id, subscription_status
+      FROM organization_billing WHERE organization_id = $1`, [orgId]).then(({ rows }) => rows[0]);
+    assert.deepEqual(await billing(), { stripe_customer_id: customerId, stripe_subscription_id: null, subscription_status: null });
+
+    fixture.subscriptions = [fixture.subscription];
+    fixture.subscription.status = 'incomplete';
+    assert.deepEqual(await checkout(), { status: 200, body: { url: checkoutUrl } });
+    assert.equal((await addProject()).status, 409);
+    fixture.subscriptions = [];
+    fixture.subscription.status = 'active';
+    fixture.sessionStatus = 'complete';
+    assert.equal((await first.fetch('/?checkout=complete')).status, 404);
+    assert.equal((await checkout()).status, 409);
+    assert.equal((await sendEvent('evt_checkout', 'checkout.session.completed')).status, 204);
+    assert.equal((await addProject()).status, 409);
+
+    const previous = { ...fixture.subscription, id: 'sub_previous', status: 'canceled' };
+    fixture.subscriptions = [fixture.subscription, previous];
+    const original = stripeEvent('evt_paid', 'invoice.paid');
+    const started = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    fixture.lookup = async () => { started.resolve(); await proceed.promise; };
+    const reads = fixture.subscriptionReads;
+    const deliveries = [delivery(original), delivery(original, second), sendEvent('evt_update', 'customer.subscription.updated')];
+    try {
+      await started.promise;
+      assert.equal(fixture.subscriptionReads, reads + 1);
+    } finally {
+      proceed.resolve();
+    }
+    assert.deepEqual((await Promise.all(deliveries)).map(({ status }) => status), [204, 204, 204]);
+    assert.equal(fixture.subscriptionReads, reads + 2);
+    assert.equal((await delivery(original)).status, 204);
+    assert.equal(fixture.subscriptionReads, reads + 2);
+    assert.deepEqual((await database.query('SELECT event_id FROM stripe_processed_events ORDER BY event_id')).rows,
+      ['evt_checkout', 'evt_paid', 'evt_update'].map((event_id) => ({ event_id })));
+    assert.deepEqual(await billing(), { stripe_customer_id: customerId, stripe_subscription_id: subscriptionId, subscription_status: 'active' });
+    assert.deepEqual(await status(), { status: 200, body: { plan: 'pro', subscription_status: 'active', project_limit: 25 } });
+
+    fixture.subscription.latest_invoice.status = 'open';
+    assert.equal((await sendEvent('evt_payment_failed', 'invoice.payment_failed', 'active')).status, 204);
+    assert.equal((await addProject()).status, 409);
+    fixture.subscription.status = 'past_due';
+    assert.equal((await sendEvent('evt_old_active', 'customer.subscription.updated', 'active')).status, 204);
+    assert.equal((await billing()).subscription_status, 'past_due');
+    assert.equal((await checkout()).status, 409);
+
+    const retry = stripeEvent('evt_retry', 'invoice.paid');
+    fixture.lookup = async () => { throw new Error('Stripe unavailable'); };
+    assert.equal((await delivery(retry)).status, 503);
+    assert.equal((await database.query("SELECT event_id FROM stripe_processed_events WHERE event_id = 'evt_retry'")).rowCount, 0);
+    assert.equal((await addProject()).status, 503);
+    fixture.lookup = async () => {};
+    fixture.subscription.status = 'active';
+    fixture.subscription.latest_invoice.status = 'paid';
+    fixture.subscription.items.data[0].price.id = 'price_other';
+    assert.equal((await addProject()).status, 409);
+    fixture.subscription.items.data[0].price.id = 'price_fixture';
+    fixture.subscription.metadata.organization_id = randomUUID();
+    assert.equal((await addProject()).status, 409);
+    fixture.subscription.metadata.organization_id = orgId;
+    previous.status = 'active';
+    assert.equal((await addProject()).status, 409);
+    previous.status = 'canceled';
+    fixture.subscription.cancel_at = Math.floor(Date.now() / 1000) - 1;
+    assert.equal((await addProject()).status, 409);
+    fixture.subscription.cancel_at = Math.floor(Date.now() / 1000) + 1200;
+    assert.equal((await delivery(retry)).status, 204);
+    assert.equal((await sendEvent('evt_late_failure', 'invoice.payment_failed', 'past_due')).status, 204);
+    assert.equal((await billing()).subscription_status, 'active');
+
+    fixture.subscription.status = 'unpaid';
+    assert.equal((await sendEvent('evt_unpaid', 'customer.subscription.updated', 'unpaid')).status, 204);
+    assert.deepEqual(await status(), { status: 200, body: { plan: 'free', subscription_status: 'unpaid', project_limit: 3 } });
+    assert.equal((await addProject()).status, 409);
+
+    fixture.subscription.status = 'canceled';
+    assert.equal((await sendEvent('evt_canceled', 'customer.subscription.deleted', 'canceled')).status, 204);
+    assert.equal((await sendEvent('evt_late_active', 'customer.subscription.created', 'active')).status, 204);
+    assert.equal((await billing()).subscription_status, 'canceled');
+    assert.deepEqual(await status(), { status: 200, body: { plan: 'free', subscription_status: 'canceled', project_limit: 3 } });
+    assert.equal((await addProject()).status, 409);
+
+    const replacement = { ...fixture.subscription, id: 'sub_replacement', status: 'active', cancel_at: null };
+    fixture.subscriptions = [replacement, fixture.subscription, previous];
+    assert.equal((await sendEvent('evt_late_cancellation', 'customer.subscription.deleted', 'canceled')).status, 204);
+    assert.deepEqual(await billing(), { stripe_customer_id: customerId,
+      stripe_subscription_id: replacement.id, subscription_status: 'active' });
+    const proCreations = await Promise.all(Array.from({ length: 24 }, (_, index) => addProject(index % 2 ? first : second)));
+    assert.equal(proCreations.filter(({ status }) => status === 201).length, 22);
+    assert.equal(proCreations.filter(({ status }) => status === 409).length, 2);
+    assert.equal((await first.request<unknown[]>(owner.token, `/v1/organizations/${orgId}/projects`)).body.length, 25);
+  });
+
+  await t.test('a stalled billing tenant leaves capacity for other tenants on two API instances', { timeout: 20_000 }, async (t) => {
+    const owner = await registerAndLogin('stalled-stripe@example.test');
+    const unrelatedEmail = 'unrelated-stripe@example.test';
+    const unrelated = await registerAndLogin(unrelatedEmail);
+    const organization = await createOrganization(database, owner.id, 'Stalled billing tenant');
+    const other = await createOrganization(database, unrelated.id, 'Unrelated tenant');
+    const { stripe } = stripeFixture(organization.id);
+    const began = Promise.withResolvers<void>();
+    const releaseStripe = Promise.withResolvers<void>();
+    let stripeReads = 0;
+    const options = { authRateLimiter: async () => 0, stripe: {
+      ...stripe,
+      async subscriptions(customer: string, orgId: string) {
+        assert.equal(customer, 'cus_stalled_fixture');
+        assert.equal(orgId, organization.id);
+        stripeReads++;
+        began.resolve();
+        await releaseStripe.promise;
+        return {
+          subscription: { id: 'sub_stalled_fixture', status: 'canceled' as const, eligible: false, startsAt: 0, endsAt: 0 },
+          hasOngoingSubscription: false, hasPro: false,
+        };
+      },
+    } };
+    const createInstance = async () => {
+      const pool = new pg.Pool({ connectionString: workerUrl.href, max: 3, connectionTimeoutMillis: 2_000 });
+      const instance = await startApi(pool, options);
+      t.after(async () => { await instance.close(); await pool.end(); });
+      return instance;
+    };
+    const first = await createInstance();
+    const second = await createInstance();
+    const billingPath = `/v1/organizations/${organization.id}/billing`;
+    const projectsPath = `/v1/organizations/${other.id}/projects`;
+    const auth = { authorization: `Bearer ${unrelated.token}` };
+    await database.query('INSERT INTO organization_billing (organization_id, stripe_customer_id) VALUES ($1, $2)',
+      [organization.id, 'cus_stalled_fixture']);
+    const held = first.request(owner.token, billingPath);
+    try {
+      await Promise.race([began.promise, held.then(({ status }) => assert.fail(`Billing exited early: ${status}`))]);
+      const contenders = Array.from({ length: 20 }, (_, index) =>
+        (index % 2 ? first : second).request(owner.token, billingPath));
+      const responses = await Promise.all([first, second].flatMap((instance) => [
+        instance.fetch(projectsPath, { headers: auth, signal: AbortSignal.timeout(5_000) }),
+        instance.fetch('/v1/auth/login', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5_000),
+          body: JSON.stringify({ email: unrelatedEmail, password }),
+        }),
+      ]));
+      assert.deepEqual(responses.map(({ status }) => status), [200, 200, 200, 200]);
+      const created = await second.fetch(projectsPath, {
+        method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, signal: AbortSignal.timeout(5_000),
+        body: JSON.stringify({ name: 'Available during Stripe outage' }),
+      });
+      assert.equal(created.status, 201);
+      assert.ok((await Promise.all(contenders)).every(({ status }) => status === 503));
+      assert.equal(stripeReads, 1);
+    } finally {
+      releaseStripe.resolve();
+      assert.equal((await held).status, 200);
+    }
+    assert.equal((await second.request(owner.token, billingPath)).status, 200);
+  });
+
+  await t.test('a cross-instance billing retry expires while its admission slots stay busy', { timeout: 12_000 }, async (t) => {
+    const owner = await registerAndLogin('retry-deadline@example.test');
+    const org = await createOrganization(database, owner.id, 'Retry deadline');
+    await database.query('INSERT INTO organization_billing (organization_id, stripe_customer_id) VALUES ($1, $2)',
+      [org.id, 'cus_retry_deadline']);
+
+    const firstPool = new pg.Pool({ connectionString: workerUrl.href, max: 3 });
+    const secondPool = new pg.Pool({ connectionString: workerUrl.href, max: 3 });
+    const firstInStripe = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const releaseSlots = Promise.withResolvers<void>();
+    const slotsOccupied = Promise.withResolvers<void>();
+    const holders: Promise<void>[] = [];
+    let occupied = 0;
+    let lockAttempts = 0;
+    let checkouts = 0;
+    let retryStripeReads = 0;
+    secondPool.on('acquire', () => { checkouts++; });
+
+    const secondDatabase: Database = {
+      async connect() {
+        const client = await secondPool.connect();
+        return {
+          async query<Row extends Record<string, unknown>>(sql: string, values?: string[]) {
+            const organizationLock = sql.endsWith('FOR NO KEY UPDATE NOWAIT');
+            if (organizationLock) lockAttempts++;
+            try {
+              return await client.query<Row>(sql, values);
+            } catch (error) {
+              if (organizationLock && lockAttempts === 1 && (error as { code?: string }).code === '55P03') {
+                // Reserve both slots before the failed attempt rolls back and schedules its retry.
+                for (let slot = 0; slot < 2; slot++) {
+                  holders.push(billingTransaction(secondDatabase, async () => {
+                    if (++occupied === 2) slotsOccupied.resolve();
+                    await releaseSlots.promise;
+                  }));
+                }
+              }
+              throw error;
+            }
+          },
+          release: (error?: Error) => client.release(error),
+        } satisfies Connection;
+      },
+    };
+
+    const { stripe } = stripeFixture(org.id);
+    const canceled = {
+      subscription: { id: 'sub_retry_deadline', status: 'canceled' as const, eligible: false, startsAt: 0, endsAt: 0 },
+      hasOngoingSubscription: false, hasPro: false,
+    };
+    const first = await startApi(firstPool, { authRateLimiter: async () => 0, stripe: {
+      ...stripe, async subscriptions() {
+        firstInStripe.resolve();
+        await releaseFirst.promise;
+        return canceled;
+      },
+    } });
+    const second = await startApi(secondDatabase, { authRateLimiter: async () => 0, stripe: {
+      ...stripe, async subscriptions() { retryStripeReads++; return canceled; },
+    } });
+    t.after(async () => {
+      await Promise.all([first.close(), second.close()]);
+      await Promise.all([firstPool.end(), secondPool.end()]);
+    });
+
+    const path = `/v1/organizations/${org.id}/billing`;
+    const held = first.request(owner.token, path);
+    let retry: Promise<Response> | undefined;
+    try {
+      await Promise.race([firstInStripe.promise, held.then(({ status }) => assert.fail(`Billing exited early: ${status}`))]);
+      retry = second.fetch(path, { headers: { authorization: `Bearer ${owner.token}` } });
+      await Promise.race([slotsOccupied.promise, retry.then(({ status }) => assert.fail(`Retry exited early: ${status}`))]);
+
+      const atObservedDelay = delay(1_154);
+      const expired = await Promise.race([retry, atObservedDelay.then(() => null)]);
+      assert.ok(expired, 'The retry must expire before the admission slots are released at 1,154 ms');
+      assert.equal(expired.status, 503);
+      assert.equal(expired.headers.get('retry-after'), '1');
+      await atObservedDelay;
+      assert.equal(checkouts, 4, 'Only authentication, the failed attempt and the two slot holders acquired connections');
+      assert.equal(lockAttempts, 1);
+      assert.equal(retryStripeReads, 0);
+      assert.equal(secondPool.totalCount - secondPool.idleCount, 2, 'Only the slot holders still own connections');
+      assert.equal(secondPool.waitingCount, 0);
+    } finally {
+      releaseFirst.resolve();
+      try {
+        await held;
+      } finally {
+        releaseSlots.resolve();
+        await Promise.all([retry, ...holders]);
+      }
+    }
+    assert.equal(secondPool.totalCount, secondPool.idleCount);
+    assert.equal(checkouts, 4, 'The expired retry did not wake up when a slot was freed');
+    assert.equal(retryStripeReads, 0);
   });
 
   await t.test('a failed owner membership insert leaves neither row behind', async () => {

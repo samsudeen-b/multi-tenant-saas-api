@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS API Plan
 
-Milestone 2C adds organization membership management to the invitations delivered in Milestone 2B and the registration, sign-in, organizations, and tenant-scoped projects delivered in Milestone 2A.
+Milestone 3 adds test-mode organization billing to the authentication, organization, invitation, membership, and tenant-scoped project API.
 
 ## Authentication
 
@@ -57,6 +57,18 @@ Each operation requires the caller's current `owner` role in the named organizat
 
 Role changes and removals apply on subsequent requests as soon as the transaction commits. The user's bearer token continues to work in their other organizations. The existing trigger and constraints protect ownership, so no schema migration is required.
 
+## Milestone 3 organization billing
+
+Pro is the single paid organization plan. It uses one recurring monthly Stripe test-mode Price and allows exactly 25 projects per organization. Organizations without an eligible subscription can create up to 3 projects. At either limit, project creation returns `409`. Existing projects remain readable after a downgrade, including when an organization already exceeds its new limit. Concurrent creation requests share the same organization limit.
+
+| Endpoint | Access and behavior |
+| --- | --- |
+| `POST /organizations/:orgId/billing/checkout` | Current owner. Starts or reuses a Stripe test Checkout session and returns its URL. |
+| `GET /organizations/:orgId/billing` | Current owner. Returns the effective plan, subscription status, and project limit. |
+| `POST /billing/stripe/webhook` | Stripe test-mode deliveries with a valid signature over the raw body. |
+
+Pro requires an active subscription for the configured Price with a paid latest invoice and a current billing period. Failed payments, paused collection, and ended subscriptions fall back to the free limit. Scheduled cancellation retains Pro through the paid period while Stripe still reports the subscription as active. Checkout redirects have no effect on access. The API reconciles against current Stripe state under a per-organization lock so duplicate and out-of-order deliveries cannot replay an older subscription snapshot. Paid-dependent project creation checks current Stripe state and fails closed if verification is unavailable.
+
 ## PostgreSQL tables
 
 | Table | Main fields and constraints |
@@ -67,6 +79,8 @@ Role changes and removals apply on subsequent requests as soon as the transactio
 | `memberships` | Organization and user foreign keys form the primary key. Roles are `owner`, `admin`, and `member`. A partial unique index limits each organization to one owner. A trigger restricts membership changes to the owner and prevents removal or demotion of the sole owner. |
 | `organization_invitations` | SHA-256 digest primary key, organization, invitee account and email, issuing owner, `admin` or `member` role, and expiration timestamp. Indexes support recipient-scoped invalidation and bounded cleanup. |
 | `projects` | UUID primary key, `organization_id` foreign key, `name`, and `description`. An index supports organization-scoped lists. |
+| `organization_billing` | Organization primary key, unique Stripe test customer and current subscription IDs, last observed subscription status, and the current Checkout attempt and session. |
+| `stripe_processed_events` | Stripe event ID primary key and processing time. A delivery and its billing update commit in the same transaction. |
 
 ## Verification
 
@@ -74,5 +88,6 @@ Role changes and removals apply on subsequent requests as soon as the transactio
 - `npm run test:postgres` checks authentication and session persistence, ownership safeguards, and tenant isolation using real sign-ins. Membership cases exercise owner-only listing and mutation, last-owner protection, and same-token access after promotion, demotion, and removal in one organization. Invitation cases cover owner and recipient checks, digest-only storage, expiry before bounded cleanup, role enforcement, sibling invalidation after membership removal, rollback on a failed membership insert, and concurrent acceptance.
 - `npm run typecheck` checks the API and tests with TypeScript.
 - `npm run test:redis` checks atomic admission under concurrency across API instances, shared budgets across route versions, expiry, and behavior after a Redis disconnect and reconnect.
+- Billing HTTP tests exercise raw signature verification, test-mode enforcement, and owner-only tenant access. PostgreSQL billing tests use a simulated Stripe API and cover Checkout retries, event deduplication and rollback, payment failure and recovery, cancellation and stale events, and project limits across API instances. Credentialed Stripe verification uses the [sandbox walkthrough](README.md#verify-a-credentialed-sandbox-flow).
 
 See [README.md](README.md) for local setup, schema migration, and test database configuration.

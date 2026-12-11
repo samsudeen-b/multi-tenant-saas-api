@@ -3,6 +3,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticate, login, readPassword, register } from './auth.ts';
 import { authClientAddress } from './auth-rate-limit.ts';
 import type { AuthRateLimiter } from './auth-rate-limit.ts';
+import { billingOperations } from './billing.ts';
+import type { StripeBilling } from './stripe.ts';
 import { acceptInvitation, accessProjects, createInvitation, createOrganization, HttpError, isUuid, manageMemberships } from './store.ts';
 import type { Database } from './store.ts';
 import { tokenFormat } from './tokens.ts';
@@ -16,6 +18,9 @@ export const routes = [
   ['listMembers', 'GET', '/organizations/{orgId}/members'],
   ['changeMemberRole', 'PATCH', '/organizations/{orgId}/members/{userId}'],
   ['removeMember', 'DELETE', '/organizations/{orgId}/members/{userId}'],
+  ['createCheckout', 'POST', '/organizations/{orgId}/billing/checkout'],
+  ['readBilling', 'GET', '/organizations/{orgId}/billing'],
+  ['stripeWebhook', 'POST', '/billing/stripe/webhook'],
   ['createProject', 'POST', '/organizations/{orgId}/projects'],
   ['listProjects', 'GET', '/organizations/{orgId}/projects'],
   ['readProject', 'GET', '/organizations/{orgId}/projects/{projectId}'],
@@ -46,7 +51,7 @@ function send(response: ServerResponse, status: number, body: unknown) {
   response.end(JSON.stringify(body));
 }
 
-async function readBody(request: IncomingMessage, allowedKeys: string[]) {
+async function readRawJson(request: IncomingMessage, limit: number) {
   const mediaType = request.headers['content-type']?.split(';')[0].trim().toLowerCase();
   if (mediaType !== 'application/json') throw new HttpError(415, 'Expected application/json');
 
@@ -54,13 +59,18 @@ async function readBody(request: IncomingMessage, allowedKeys: string[]) {
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 16_384) throw new HttpError(413, 'Request body is too large');
+    if (size > limit) throw new HttpError(413, 'Request body is too large');
     chunks.push(chunk);
   }
 
+  return Buffer.concat(chunks);
+}
+
+async function readBody(request: IncomingMessage, allowedKeys: string[]) {
+  const rawBody = await readRawJson(request, 16_384);
   let body: unknown;
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    body = JSON.parse(rawBody.toString('utf8'));
   } catch {
     throw new HttpError(400, 'Invalid JSON');
   }
@@ -125,13 +135,30 @@ function limitAuthRequests() {
 export function createApi(database: Database, {
   authRateLimiter,
   trustedProxyIps = [],
-}: { authRateLimiter: AuthRateLimiter; trustedProxyIps?: readonly string[] }) {
+  stripe,
+  stagingReleaseId,
+}: { authRateLimiter: AuthRateLimiter; trustedProxyIps?: readonly string[]; stripe?: StripeBilling; stagingReleaseId?: string }) {
   const runAuthRequest = limitAuthRequests();
   const clientAddress = authClientAddress(trustedProxyIps);
+  const billing = billingOperations(database, stripe);
   return createServer(async (request, response) => {
     try {
       const path = (request.url ?? '').split('?')[0];
-      const { operation, params: [orgId, resourceId] } = matchRoute(request.method, path);
+      const { operation, params: [organizationId, resourceId] } = matchRoute(request.method, path);
+      const orgId = organizationId?.toLowerCase();
+      if (operation === 'stripeWebhook') {
+        const signature = request.headers['stripe-signature'];
+        if (typeof signature !== 'string') {
+          if (stagingReleaseId) {
+            response.setHeader('X-Staging-Release', stagingReleaseId);
+            response.setHeader('Cache-Control', 'no-store');
+          }
+          throw new HttpError(400, 'Stripe-Signature is required');
+        }
+        await billing.webhook(await readRawJson(request, 256 * 1024), signature);
+        response.writeHead(204).end();
+        return;
+      }
       if (operation === 'register' || operation === 'login') {
         const registration = operation === 'register';
         response.setHeader('cache-control', 'no-store');
@@ -161,6 +188,14 @@ export function createApi(database: Database, {
       if (operation === 'createOrganization') {
         const { name } = await readBody(request, ['name']);
         send(response, 201, await createOrganization(database, userId, readName(name)));
+        return;
+      }
+
+      if (operation === 'createCheckout' || operation === 'readBilling') {
+        response.setHeader('cache-control', 'no-store');
+        if (!isUuid(orgId)) throw new HttpError(404, 'Organization not found');
+        if (operation === 'createCheckout') send(response, 200, await billing.checkout(userId, orgId));
+        else send(response, 200, await billing.status(userId, orgId));
         return;
       }
 
@@ -206,7 +241,7 @@ export function createApi(database: Database, {
       if (projectId && !isUuid(projectId)) throw new HttpError(404, 'Project not found');
       if (operation === 'listProjects' || operation === 'readProject') {
         const action = operation === 'readProject' ? { kind: 'read' as const, projectId } : { kind: 'list' as const };
-        send(response, 200, await accessProjects(database, userId, orgId, action));
+        send(response, 200, await accessProjects(database, userId, orgId, action, billing.hasPro));
         return;
       }
 
@@ -215,7 +250,7 @@ export function createApi(database: Database, {
         throw new HttpError(400, 'Description must contain at most 2000 characters');
       }
       const action = { kind: 'create' as const, name: readName(name), description };
-      send(response, 201, await accessProjects(database, userId, orgId, action));
+      send(response, 201, await accessProjects(database, userId, orgId, action, billing.hasPro));
     } catch (error) {
       if (error instanceof HttpError) {
         if (error.status === 401) response.setHeader('www-authenticate', 'Bearer');

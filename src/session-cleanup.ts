@@ -48,7 +48,7 @@ export function startExpiredTokenCleanup(database: Database) {
         deleteExpiredTokens(database),
         deleteExpiredInvitations(database),
       ]);
-      if (sessions.status === 'rejected') console.error('Expired session cleanup failed', sessions.reason);
+      if (sessions.status === 'rejected') console.error('Expired session cleanup failed');
       if (invitations.status === 'rejected') console.error('Expired invitation cleanup failed');
     } finally {
       running = false;

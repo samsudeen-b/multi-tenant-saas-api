@@ -1,0 +1,111 @@
+name: API checks and staging
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: api_test
+          POSTGRES_PASSWORD: disposable_ci_password
+          POSTGRES_DB: api_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U api_test -d api_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - name: Require protected main for a manual release
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main || "$GITHUB_REF_PROTECTED" != true ]]; then
+            echo 'Staging releases require a manual run from protected main.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0 # The upgrade test loads the pinned prior schema from Git.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Create a non-superuser PostgreSQL test login
+        env:
+          TEST_ADMIN_DATABASE_URL: postgresql://api_test:disposable_ci_password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/api_test
+        run: |
+          node --input-type=module <<'NODE'
+          import pg from 'pg';
+          const client = new pg.Client({ connectionString: process.env.TEST_ADMIN_DATABASE_URL });
+          await client.connect();
+          try {
+            await client.query("CREATE ROLE api_test_login LOGIN CREATEROLE PASSWORD 'disposable_test_login'");
+            await client.query('GRANT CONNECT, CREATE ON DATABASE api_test TO api_test_login');
+          } finally {
+            await client.end();
+          }
+          NODE
+      - run: npm run test:postgres
+        env:
+          TEST_DATABASE_URL: postgresql://api_test_login:disposable_test_login@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/api_test
+      - run: npm run test:redis
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
+      - run: |
+          bash -n deploy/staging-release.sh
+          bash -n deploy/staging-send.sh
+          bash -n test/staging-release.test.sh
+          bash test/staging-release.test.sh
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: staging
+      url: https://${{ vars.STAGING_API_HOST }}
+    concurrency:
+      group: api-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Package the verified revision
+        run: |
+          npm ci --omit=dev --ignore-scripts --bin-links=false
+          tar -czf "$RUNNER_TEMP/api-staging.tgz" package.json package-lock.json src node_modules
+      - name: Release and verify public HTTPS over the staging deployment session
+        env:
+          STAGING_API_HOST: ${{ vars.STAGING_API_HOST }}
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
+        run: bash deploy/staging-send.sh "$RUNNER_TEMP/api-staging.tgz"
