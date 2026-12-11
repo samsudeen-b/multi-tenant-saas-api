@@ -62,23 +62,27 @@ Membership management uses the existing schema. Deploy the updated API after app
 
 ## API endpoints
 
+All 11 API operations are available under `/v1`. The original URLs also work. For example, `POST /auth/login` and `POST /v1/auth/login` accept the same credentials and issue tokens that work on both URL forms. The OpenAPI 3.1 specification describes the versioned routes, request and response schemas, permissions, and errors. [OpenAPI specification](openapi.json)
+
 Send `Content-Type: application/json` for POST and PATCH requests. Standard email addresses are trimmed and lowercased. For a legacy address outside the registration format, use the email exactly as stored when signing in or creating an invitation. Registration accepts passwords of 15 to 128 characters and preserves whitespace in passwords. Sign-in returns a bearer token and its UTC expiration time. Send the token in `Authorization: Bearer <token>` when accessing protected routes.
 
 | Method and path | Access | Request body | Success response |
 | --- | --- | --- | --- |
-| `POST /auth/register` | Public | `{"email":"user@example.test","password":"a long example passphrase"}` | `201` with `id` and `email` |
-| `POST /auth/login` | Public | `{"email":"user@example.test","password":"a long example passphrase"}` | `200` with `token` and `expires_at` |
-| `POST /organizations` | Any authenticated user. The creator becomes the owner. | `{"name":"Example organization"}` | `201` with `id` and `name` |
-| `POST /organizations/:orgId/invitations` | Current owner of the organization | `{"email":"invitee@example.test","role":"member"}` | `201` with `token` and `expires_at` |
-| `POST /organizations/:orgId/invitations/accept` | Signed-in account named by the invitation | `{"token":"<invitation token>"}` | `200` with `organization_id`, `user_id`, and `role` |
-| `GET /organizations/:orgId/members` | Current owner of the organization | — | `200` with an array of memberships sorted by `user_id`, including the owner |
-| `PATCH /organizations/:orgId/members/:userId` | Current owner of the organization | `{"role":"admin"}` | `200` with the updated membership |
-| `DELETE /organizations/:orgId/members/:userId` | Current owner of the organization | — | `204` with an empty body |
-| `POST /organizations/:orgId/projects` | Owner or admin of the organization | `{"name":"Example project","description":"Optional text"}` | `201` with the project |
-| `GET /organizations/:orgId/projects` | Any member of the organization | — | `200` with an array of projects |
-| `GET /organizations/:orgId/projects/:projectId` | Any member of the organization | — | `200` with the project |
+| `POST /v1/auth/register` | Public | `{"email":"user@example.test","password":"a long example passphrase"}` | `201` with `id` and `email` |
+| `POST /v1/auth/login` | Public | `{"email":"user@example.test","password":"a long example passphrase"}` | `200` with `token` and `expires_at` |
+| `POST /v1/organizations` | Any authenticated user. The creator becomes the owner. | `{"name":"Example organization"}` | `201` with `id` and `name` |
+| `POST /v1/organizations/{orgId}/invitations` | Current owner of the organization | `{"email":"invitee@example.test","role":"member"}` | `201` with `token` and `expires_at` |
+| `POST /v1/organizations/{orgId}/invitations/accept` | Signed-in account named by the invitation | `{"token":"<invitation token>"}` | `200` with `organization_id`, `user_id`, and `role` |
+| `GET /v1/organizations/{orgId}/members` | Current owner of the organization | — | `200` with an array of memberships sorted by `user_id`, including the owner |
+| `PATCH /v1/organizations/{orgId}/members/{userId}` | Current owner of the organization | `{"role":"admin"}` | `200` with the updated membership |
+| `DELETE /v1/organizations/{orgId}/members/{userId}` | Current owner of the organization | — | `204` with an empty body |
+| `POST /v1/organizations/{orgId}/projects` | Owner or admin of the organization | `{"name":"Example project","description":"Optional text"}` | `201` with the project |
+| `GET /v1/organizations/{orgId}/projects` | Any member of the organization | — | `200` with an array of projects |
+| `GET /v1/organizations/{orgId}/projects/{projectId}` | Any member of the organization | — | `200` with the project |
 
-Organization and project names are trimmed and must contain 1–200 characters. The project description defaults to an empty string and accepts up to 2,000 characters. Each project includes `id`, `organization_id`, `name`, and `description`.
+Registration email addresses have a maximum of 254 characters after trimming and lowercasing. The local part is limited to 64 characters and uses dot-separated segments. The normalized domain requires at least two labels, each 1–63 characters, made of ASCII letters, digits, or interior hyphens.
+
+Trimmed organization and project names must contain 1–200 Unicode code points. Project descriptions preserve whitespace, default to an empty string, and allow up to 2,000 Unicode code points. For example, `😀` counts as one code point. Names and descriptions disallow NUL. Each project includes `id`, `organization_id`, `name`, and `description`.
 
 Registration returns `409` for a duplicate email. Login returns `401` with the same response for an unknown email or incorrect password. Protected routes return `401` for missing, invalid, or expired tokens, `403` for an insufficient role, and `404` when the organization is outside the caller's memberships or the project is absent from the requested organization.
 
@@ -86,11 +90,37 @@ Each listed or updated membership includes `organization_id`, `user_id`, and `ro
 
 Registration and login share a per-server limit of two active requests and eight waiting requests after body validation. Excess requests receive `503 Service Unavailable` with `Retry-After: 1`. Unknown accounts still go through password derivation.
 
+Error responses use a JSON object with an `error` string. For example, a protected request without a bearer token returns `401 Unauthorized` with `WWW-Authenticate: Bearer` and the body `{"error":"Authentication required"}`.
+
+## Try the versioned API locally
+
+With the server running, register a new local test account, sign in, and create an organization and a project. Use an unused email for registration.
+
+```powershell
+$api = 'http://127.0.0.1:3000/v1'
+$credentials = @{
+  email = 'user@example.test'
+  password = 'a long example passphrase'
+} | ConvertTo-Json
+$account = Invoke-RestMethod -Method Post -Uri "$api/auth/register" -ContentType 'application/json' -Body $credentials
+$session = Invoke-RestMethod -Method Post -Uri "$api/auth/login" -ContentType 'application/json' -Body $credentials
+$headers = @{ Authorization = "Bearer $($session.token)" }
+
+$org = Invoke-RestMethod -Method Post -Uri "$api/organizations" -Headers $headers `
+  -ContentType 'application/json' -Body '{"name":"Example organization"}'
+$projects = "$api/organizations/$($org.id)/projects"
+$project = Invoke-RestMethod -Method Post -Uri $projects -Headers $headers `
+  -ContentType 'application/json' -Body '{"name":"Example project"}'
+
+Invoke-RestMethod -Uri $projects -Headers $headers
+Invoke-RestMethod -Uri "$projects/$($project.id)" -Headers $headers
+```
+
 ## Try invitations locally
 
-1. Register and sign in as two separate users on the loopback API. As the owner, create an organization and use your login token to send `POST /organizations/:orgId/invitations` with the invitee's registered email and either `admin` or `member`.
+1. Register and sign in as two separate users on the loopback API. As the owner, create an organization and use your login token to send `POST /v1/organizations/{orgId}/invitations` with the invitee's registered email and either `admin` or `member`.
 2. The API returns the invitation token once in the JSON response with `Cache-Control: no-store`. It expires after 24 hours. Share the organization ID and invitation token directly with the intended person over a trusted private channel. For a two-account test on one machine, keep the token in memory in your local client. Keep it out of URLs, shell history, request logs, screenshots, and shared files. This demo sends no email.
-3. As the invitee, use your own login token in the `Authorization` header. Send the invitation token in the JSON body of `POST /organizations/:orgId/invitations/accept`. After a successful response, your existing login token can access that organization's projects according to the granted role.
+3. As the invitee, use your own login token in the `Authorization` header. Send the invitation token in the JSON body of `POST /v1/organizations/{orgId}/invitations/accept`. After a successful response, your existing login token can access that organization's projects according to the granted role.
 
 Creation returns `404` for an unregistered address and `409` for an existing member. Acceptance returns the same `404` for an unknown, expired, used, or mismatched invitation, and `409` if the invitee already has a membership. The invitation grants access only when acceptance commits. PostgreSQL stores the invitation token's SHA-256 digest. A successful acceptance removes every outstanding invitation for that account in the issuing organization in the same transaction as the membership insert. If the owner later removes the membership, rejoining requires a new invitation.
 
@@ -106,7 +136,7 @@ Creation returns `404` for an unregistered address and `409` for an existing mem
 
 | Check | Command | Requirements |
 | --- | --- | --- |
-| HTTP tests | `npm test` | Uses a test double for the database. |
+| HTTP tests | `npm test` | Uses a test double for the database. Checks versioned requests, the original URLs, and the OpenAPI operation list against the HTTP router. |
 | Typecheck | `npm run typecheck` | Runs `tsc --noEmit`. |
 | PostgreSQL integration tests | `npm run test:postgres` | Set `TEST_DATABASE_URL` to a dedicated PostgreSQL test database. The database role needs permission to create schemas. The suite applies `db/schema.sql` in a temporary schema and drops the schema when it finishes. |
 

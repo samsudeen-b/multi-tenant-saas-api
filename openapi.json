@@ -1,0 +1,655 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Multi-Tenant SaaS API",
+    "version": "1.0.0",
+    "description": "Version 1 of the HTTP API. The unversioned aliases use the same behavior. Protected operations check current tenant membership and permissions where applicable. Errors are JSON objects with an error string. Unknown paths and unsupported methods return 404 with \"Route not found\"."
+  },
+  "security": [{"bearerAuth": []}],
+  "tags": [
+    {"name": "Authentication"},
+    {"name": "Organizations"},
+    {"name": "Invitations"},
+    {"name": "Memberships"},
+    {"name": "Projects"}
+  ],
+  "paths": {
+    "/v1/auth/register": {
+      "post": {
+        "operationId": "register",
+        "tags": ["Authentication"],
+        "summary": "Register an account",
+        "description": "Public. The server trims and lowercases the email. Password whitespace is preserved. Registration and sign-in share two active slots and eight waiting slots per server.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Registration"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Account created.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Account"}}}
+          },
+          "400": {
+            "description": "Invalid JSON, unexpected fields, or field validation failed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "409": {
+            "description": "The normalized email is already registered.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {
+            "description": "The request body exceeds 16,384 bytes.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Connection": {"$ref": "#/components/headers/CloseConnection"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "415": {
+            "description": "The request must use Content-Type: application/json.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {
+            "description": "An unexpected server error occurred.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "503": {
+            "description": "The shared registration and sign-in queue is full.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          }
+        }
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "operationId": "login",
+        "tags": ["Authentication"],
+        "summary": "Sign in",
+        "description": "Public. Sign-in returns a bearer token that expires after 24 hours. The server trims and lowercases standard email addresses. Supply a legacy email exactly as stored.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Login"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExpiringToken"}}}
+          },
+          "400": {
+            "description": "Invalid JSON, unexpected fields, or field validation failed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "401": {
+            "description": "The email or password is incorrect.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "WWW-Authenticate": {"$ref": "#/components/headers/BearerChallenge"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {
+            "description": "The request body exceeds 16,384 bytes.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Connection": {"$ref": "#/components/headers/CloseConnection"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "415": {
+            "description": "The request must use Content-Type: application/json.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {
+            "description": "An unexpected server error occurred.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "503": {
+            "description": "The shared registration and sign-in queue is full.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          }
+        }
+      }
+    },
+    "/v1/organizations": {
+      "post": {
+        "operationId": "createOrganization",
+        "tags": ["Organizations"],
+        "summary": "Create an organization",
+        "description": "Any authenticated account can create an organization. The creator becomes its owner in the same transaction.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OrganizationInput"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Organization created.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Organization"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "413": {"$ref": "#/components/responses/BodyTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/invitations": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}],
+      "post": {
+        "operationId": "createInvitation",
+        "tags": ["Invitations"],
+        "summary": "Invite a registered account",
+        "description": "Requires the current owner of the organization. The invitation grants the admin or member role on acceptance. Its raw token is returned only here and expires after 24 hours.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InvitationInput"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Invitation created.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExpiringToken"}}}
+          },
+          "400": {
+            "description": "Invalid JSON, unexpected fields, or field validation failed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {
+            "description": "The caller’s current role does not permit this operation.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "404": {
+            "description": "The organization is absent or outside the caller’s memberships, its ID is malformed, or the invitee is unregistered.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "409": {
+            "description": "The invitee is already a member.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {
+            "description": "The request body exceeds 16,384 bytes.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Connection": {"$ref": "#/components/headers/CloseConnection"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "415": {
+            "description": "The request must use Content-Type: application/json.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/invitations/accept": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}],
+      "post": {
+        "operationId": "acceptInvitation",
+        "tags": ["Invitations"],
+        "summary": "Accept an invitation",
+        "description": "Requires the authenticated account addressed by the invitation. Success creates the membership and invalidates that account’s other outstanding invitations to the same organization.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InvitationAcceptance"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Invitation accepted.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Membership"}}}
+          },
+          "400": {
+            "description": "Invalid JSON, unexpected fields, or field validation failed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {
+            "description": "The organization ID is malformed or the invitation is unknown, expired, used, or mismatched to the organization or caller.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "409": {
+            "description": "The invitee already has a membership.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {
+            "description": "The request body exceeds 16,384 bytes.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Connection": {"$ref": "#/components/headers/CloseConnection"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "415": {
+            "description": "The request must use Content-Type: application/json.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/members": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}],
+      "get": {
+        "operationId": "listMembers",
+        "tags": ["Memberships"],
+        "summary": "List organization memberships",
+        "description": "Requires the current owner of the organization. The list includes the owner and is sorted by user ID.",
+        "responses": {
+          "200": {
+            "description": "Memberships in the organization.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Membership"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {
+            "description": "The caller’s current role does not permit this operation.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "404": {
+            "description": "The organization is absent or outside the caller’s memberships, or the identifier is malformed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/members/{userId}": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}, {"$ref": "#/components/parameters/UserId"}],
+      "patch": {
+        "operationId": "changeMemberRole",
+        "tags": ["Memberships"],
+        "summary": "Change a member’s role",
+        "description": "Requires the current owner of the organization. Assigns admin or member. The change takes effect on subsequent requests, including requests with existing bearer tokens.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RoleChange"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Membership updated.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Membership"}}}
+          },
+          "400": {
+            "description": "Invalid JSON, unexpected fields, or field validation failed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {
+            "description": "The caller’s current role does not permit this operation.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "404": {
+            "description": "The organization or target membership is unavailable in the requested organization, or an identifier is malformed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "409": {
+            "description": "The sole owner’s role cannot be changed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {
+            "description": "The request body exceeds 16,384 bytes.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "Connection": {"$ref": "#/components/headers/CloseConnection"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "415": {
+            "description": "The request must use Content-Type: application/json.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "delete": {
+        "operationId": "removeMember",
+        "tags": ["Memberships"],
+        "summary": "Remove a membership",
+        "description": "Requires the current owner of the organization. Removal takes effect on subsequent requests, including requests with existing bearer tokens. Access to other organizations is unaffected.",
+        "responses": {
+          "204": {
+            "description": "Membership removed. The response has no body.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {
+            "description": "The caller’s current role does not permit this operation.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "404": {
+            "description": "The organization or target membership is unavailable in the requested organization, or an identifier is malformed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "409": {
+            "description": "The sole owner cannot be removed.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/projects": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}],
+      "post": {
+        "operationId": "createProject",
+        "tags": ["Projects"],
+        "summary": "Create a project",
+        "description": "Requires the current owner or an admin of the organization.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProjectInput"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Project created.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Project"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/OrganizationNotFound"},
+          "413": {"$ref": "#/components/responses/BodyTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "get": {
+        "operationId": "listProjects",
+        "tags": ["Projects"],
+        "summary": "List organization projects",
+        "description": "Requires any current membership in the organization. Projects are sorted by ID.",
+        "responses": {
+          "200": {
+            "description": "Projects in the organization.",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Project"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/OrganizationNotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/v1/organizations/{orgId}/projects/{projectId}": {
+      "parameters": [{"$ref": "#/components/parameters/OrgId"}, {"$ref": "#/components/parameters/ProjectId"}],
+      "get": {
+        "operationId": "readProject",
+        "tags": ["Projects"],
+        "summary": "Read a project",
+        "description": "Requires any current membership in the organization. The project must belong to the organization named in the URL.",
+        "responses": {
+          "200": {
+            "description": "Project in the organization.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Project"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {
+            "description": "The organization is absent or outside the caller’s memberships, the project is absent from that organization, or an identifier is malformed.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Opaque token returned by POST /v1/auth/login. Send it in the Authorization header."
+      }
+    },
+    "parameters": {
+      "OrgId": {
+        "name": "orgId",
+        "in": "path",
+        "required": true,
+        "description": "Organization ID.",
+        "schema": {"type": "string", "format": "uuid"}
+      },
+      "UserId": {
+        "name": "userId",
+        "in": "path",
+        "required": true,
+        "description": "User ID of the target membership.",
+        "schema": {"type": "string", "format": "uuid"}
+      },
+      "ProjectId": {
+        "name": "projectId",
+        "in": "path",
+        "required": true,
+        "description": "Project ID within the specified organization.",
+        "schema": {"type": "string", "format": "uuid"}
+      }
+    },
+    "headers": {
+      "NoStore": {"schema": {"type": "string", "const": "no-store"}},
+      "BearerChallenge": {"schema": {"type": "string", "const": "Bearer"}},
+      "CloseConnection": {"schema": {"type": "string", "const": "close"}},
+      "RetryAfter": {"schema": {"type": "string", "const": "1"}}
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {"error": {"type": "string"}}
+      },
+      "Registration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "password"],
+        "properties": {
+          "email": {
+            "type": "string",
+            "$comment": "U+212A is accepted because JavaScript toLowerCase maps it to ASCII k.",
+            "pattern": "^\\s*(?=[^\\s]{1,254}\\s*$)(?=[^@\\s]{1,64}@)[A-Za-z0-9\\u212A!#$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9\\u212A!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9\\u212A](?:[A-Za-z0-9\\u212A-]{0,61}[A-Za-z0-9\\u212A])?(?:\\.[A-Za-z0-9\\u212A](?:[A-Za-z0-9\\u212A-]{0,61}[A-Za-z0-9\\u212A])?)+\\s*$",
+            "description": "Trimmed and lowercased. The normalized address is limited to 254 characters, with a dot-separated local part of at most 64 characters and at least two domain labels of 1–63 characters each."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "minLength": 15,
+            "maxLength": 128,
+            "description": "Length is measured in Unicode code points. Whitespace is preserved."
+          }
+        }
+      },
+      "Login": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "password"],
+        "properties": {
+          "email": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Standard email addresses are trimmed and lowercased. Supply a legacy email exactly as stored."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Length is measured in Unicode code points. Whitespace is preserved."
+          }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "email"],
+        "properties": {"id": {"type": "string", "format": "uuid"}, "email": {"type": "string", "format": "email"}}
+      },
+      "Token": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "minLength": 43, "maxLength": 43},
+      "ExpiringToken": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "expires_at"],
+        "properties": {
+          "token": {"$ref": "#/components/schemas/Token"},
+          "expires_at": {"type": "string", "format": "date-time", "description": "Expiration time in UTC."}
+        }
+      },
+      "NameInput": {
+        "type": "string",
+        "pattern": "^(?![\\s\\S]*\\u0000)\\s*\\S(?:[\\s\\S]{0,198}\\S)?\\s*$",
+        "description": "Trimmed before storage. The trimmed name must contain 1–200 Unicode code points. NUL is disallowed."
+      },
+      "OrganizationInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/NameInput"}
+        }
+      },
+      "Organization": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 200}
+        }
+      },
+      "InvitationInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "role"],
+        "properties": {
+          "email": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Standard email addresses are trimmed and lowercased. Supply a legacy email exactly as stored."
+          },
+          "role": {"type": "string", "enum": ["admin", "member"]}
+        }
+      },
+      "InvitationAcceptance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token"],
+        "properties": {"token": {"$ref": "#/components/schemas/Token"}}
+      },
+      "RoleChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role"],
+        "properties": {"role": {"type": "string", "enum": ["admin", "member"]}}
+      },
+      "Membership": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["organization_id", "user_id", "role"],
+        "properties": {
+          "organization_id": {"type": "string", "format": "uuid"},
+          "user_id": {"type": "string", "format": "uuid"},
+          "role": {"type": "string", "enum": ["owner", "admin", "member"]}
+        }
+      },
+      "ProjectInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/NameInput"},
+          "description": {
+            "type": "string",
+            "maxLength": 2000,
+            "pattern": "^[^\\u0000]*$",
+            "default": "",
+            "description": "Maximum 2,000 Unicode code points. Whitespace is preserved and NUL is disallowed."
+          }
+        }
+      },
+      "Project": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "organization_id", "name", "description"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "organization_id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 200},
+          "description": {"type": "string", "maxLength": 2000}
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid JSON, unexpected fields, or field validation failed.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Unauthorized": {
+        "description": "The bearer token is missing, invalid, or expired.",
+        "headers": {"WWW-Authenticate": {"$ref": "#/components/headers/BearerChallenge"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "Forbidden": {
+        "description": "The caller’s current role does not permit this operation.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "OrganizationNotFound": {
+        "description": "The organization is absent or outside the caller’s memberships, or the identifier is malformed.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "BodyTooLarge": {
+        "description": "The request body exceeds 16,384 bytes.",
+        "headers": {"Connection": {"$ref": "#/components/headers/CloseConnection"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "UnsupportedMediaType": {
+        "description": "The request must use Content-Type: application/json.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
+      "InternalError": {
+        "description": "An unexpected server error occurred.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      }
+    }
+  }
+}

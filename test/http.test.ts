@@ -76,11 +76,14 @@ test('project reads bind the organization and project together and return a gene
   const projectId = randomUUID();
   const token = newToken();
   const queries: Array<{ sql: string; values?: string[] }> = [];
+  const project = { id: projectId, organization_id: orgId, name: 'Example', description: '' };
+  let projectExists = false;
   const connection: Connection = {
     async query<Row extends Record<string, unknown>>(sql: string, values?: string[]) {
       queries.push({ sql, values });
       const rows = sql.startsWith('SELECT user_id FROM auth_tokens') ? [{ user_id: userId }] :
-        sql.startsWith('SELECT role') ? [{ role: 'member' }] : [];
+        sql.startsWith('SELECT role') ? [{ role: 'member' }] :
+        projectExists && sql.includes('FROM projects') ? [project] : [];
       return { rows: rows as unknown as Row[] };
     },
     release() {},
@@ -95,6 +98,10 @@ test('project reads bind the organization and project together and return a gene
   const projectQuery = queries.find(({ sql }) => sql.includes('FROM projects'));
   assert.match(projectQuery?.sql ?? '', /WHERE organization_id = \$1 AND id = \$2/);
   assert.deepEqual(projectQuery?.values, [orgId, projectId]);
+  projectExists = true;
+  assert.deepEqual(await api.request(token, `/v1/organizations/${orgId}/projects/${projectId}?view=example`), {
+    status: 200, body: project,
+  });
 });
 
 test('registration and login issue a database-backed token subject to expiry and current membership', async (t) => {
@@ -138,7 +145,7 @@ test('registration and login issue a database-backed token subject to expiry and
 
   assert.equal((await api.request(undefined, '/auth/register', 'POST', { email, password: 'short' })).status, 400);
   assert.equal((await api.request(undefined, '/auth/register', 'POST', { email: 'bad@example..test', password })).status, 400);
-  assert.deepEqual(await api.request(undefined, '/auth/register', 'POST', { email: ' USER@example.test ', password }), {
+  assert.deepEqual(await api.request(undefined, '/v1/auth/register', 'POST', { email: ' USER@example.test ', password }), {
     status: 201, body: { id: userId, email },
   });
   assert.match(storedPassword, /^scrypt-v1\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
@@ -148,14 +155,15 @@ test('registration and login issue a database-backed token subject to expiry and
   assert.deepEqual(await api.request(undefined, '/auth/login', 'POST', { email, password: 'wrong' }), invalid);
   assert.deepEqual(await api.request(undefined, '/auth/login', 'POST', { email: 'unknown@example.test', password }), invalid);
   assert.equal(storedToken, '');
-  const loggedIn = await api.request<{ token: string; expires_at: string }>(undefined, '/auth/login', 'POST', { email, password });
+  const loggedIn = await api.request<{ token: string; expires_at: string }>(undefined, '/v1/auth/login', 'POST', { email, password });
   assert.equal(loggedIn.status, 200);
   const { token, expires_at } = loggedIn.body;
   assert.match(token, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(expires_at, '2030-01-01T00:00:00.000Z');
   assert.equal(storedToken, digest(token));
 
-  assert.equal((await api.request(token, projectPath)).status, 200);
+  assert.deepEqual(await api.request(token, `/v1${projectPath}`), { status: 200, body: [] });
+  assert.deepEqual(await api.request(token, projectPath), { status: 200, body: [] });
   member = false;
   assert.equal((await api.request(token, projectPath)).status, 404);
   expired = true;
@@ -188,7 +196,7 @@ test('public auth shares two active slots and eight waiting slots', { timeout: 3
   const waitingAndOverflow = Array.from({ length: 9 }, login);
   const busy = { status: 503, body: { error: 'Authentication is busy. Please retry.' } };
   assert.deepEqual(await Promise.race(waitingAndOverflow), busy);
-  assert.deepEqual(await api.request(undefined, '/auth/register', 'POST', credentials), busy);
+  assert.deepEqual(await api.request(undefined, '/v1/auth/register', 'POST', credentials), busy);
   assert.equal(lookups, 2);
 
   unblockQueries.resolve();
@@ -273,11 +281,11 @@ test('membership routes check current roles and scope every operation to the req
   assert.equal((await api.request(ownerToken, member, 'PATCH', { ...role, organization_id: otherOrgId })).status, 400);
   assert.equal((await api.request(ownerToken, `${members}/${otherOwnerId}`, 'PATCH', role)).status, 404);
   assert.equal((await api.request(ownerToken, `${members}/${otherOwnerId}`, 'DELETE')).status, 404);
-  assert.deepEqual(await api.request(ownerToken, member, 'PATCH', role), {
+  assert.deepEqual(await api.request(ownerToken, `/v1${member}`, 'PATCH', role), {
     status: 200, body: { organization_id: orgId, user_id: memberId, role: 'member' },
   });
   assert.equal((await api.request(memberToken, members)).status, 403);
-  assert.deepEqual(await api.request(ownerToken, member, 'DELETE'), { status: 204, body: undefined });
+  assert.deepEqual(await api.request(ownerToken, `/v1${member}`, 'DELETE'), { status: 204, body: undefined });
   assert.equal((await api.request(ownerToken, member, 'DELETE')).status, 404);
   assert.equal((await api.request(memberToken, members)).status, 404);
   assert.equal((await api.request(memberToken, `/organizations/${orgId}/projects`)).status, 404);
@@ -349,7 +357,7 @@ test('invitation routes enforce authentication, owner permissions, recipient, ex
   const api = await startApi({ async connect() { return connection; } });
   t.after(api.close);
 
-  const invitations = (id: string) => `/organizations/${id}/invitations`;
+  const invitations = (id: string) => `/v1/organizations/${id}/invitations`;
   const projects = (id: string) => `/organizations/${id}/projects`;
   const create = (caller: string | undefined, id = orgId, role = 'member') =>
     api.request<{ token: string; expires_at: string }>(caller, invitations(id), 'POST', { email: ' Invitee@example.test ', role });

@@ -5,9 +5,37 @@ import { acceptInvitation, accessProjects, createInvitation, createOrganization,
 import type { Database } from './store.ts';
 import { tokenFormat } from './tokens.ts';
 
-const projectPath = /^\/organizations\/([^/]+)\/projects(?:\/([^/]+))?$/;
-const invitationPath = /^\/organizations\/([^/]+)\/invitations(\/accept)?$/;
-const membershipPath = /^\/organizations\/([^/]+)\/members(?:\/([^/]+))?$/;
+export const routes = [
+  ['register', 'POST', '/auth/register'],
+  ['login', 'POST', '/auth/login'],
+  ['createOrganization', 'POST', '/organizations'],
+  ['createInvitation', 'POST', '/organizations/{orgId}/invitations'],
+  ['acceptInvitation', 'POST', '/organizations/{orgId}/invitations/accept'],
+  ['listMembers', 'GET', '/organizations/{orgId}/members'],
+  ['changeMemberRole', 'PATCH', '/organizations/{orgId}/members/{userId}'],
+  ['removeMember', 'DELETE', '/organizations/{orgId}/members/{userId}'],
+  ['createProject', 'POST', '/organizations/{orgId}/projects'],
+  ['listProjects', 'GET', '/organizations/{orgId}/projects'],
+  ['readProject', 'GET', '/organizations/{orgId}/projects/{projectId}'],
+] as const;
+
+const routeMatchers = routes.map(([operation, method, template]) => {
+  const pattern = template.split('/').map((segment) =>
+    segment.startsWith('{') ? '([^/]+)' : segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  ).join('/');
+  return { operation, method, pattern: new RegExp(`^${pattern}$`) };
+});
+
+function matchRoute(method: string | undefined, path: string) {
+  const routePath = path.startsWith('/v1/') ? path.slice('/v1'.length) : path;
+  for (const route of routeMatchers) {
+    if (route.method !== method) continue;
+    const match = route.pattern.exec(routePath);
+    if (match) return { operation: route.operation, params: match.slice(1) };
+  }
+  throw new HttpError(404, 'Route not found');
+}
+
 const emailLocalPart = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
 const emailDomainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -42,10 +70,11 @@ async function readBody(request: IncomingMessage, allowedKeys: string[]) {
 }
 
 function readName(value: unknown) {
-  if (typeof value !== 'string' || !value.trim() || value.trim().length > 200 || value.includes('\0')) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || [...name].length > 200 || name.includes('\0')) {
     throw new HttpError(400, 'Name must contain 1 to 200 characters');
   }
-  return value.trim();
+  return name;
 }
 
 function readEmail(email: unknown, requireRegistrationFormat: boolean) {
@@ -96,9 +125,9 @@ export function createApi(database: Database) {
   return createServer(async (request, response) => {
     try {
       const path = (request.url ?? '').split('?')[0];
-      const method = request.method;
-      if (method === 'POST' && (path === '/auth/register' || path === '/auth/login')) {
-        const registration = path === '/auth/register';
+      const { operation, params: [orgId, resourceId] } = matchRoute(request.method, path);
+      if (operation === 'register' || operation === 'login') {
+        const registration = operation === 'register';
         response.setHeader('cache-control', 'no-store');
         const { email, password } = await readCredentials(request, registration);
         await runAuthRequest(async () => {
@@ -109,33 +138,20 @@ export function createApi(database: Database) {
         return;
       }
 
-      const organizationCreation = method === 'POST' && path === '/organizations';
-      const invitationRoute = method === 'POST' && invitationPath.exec(path);
-      const memberRoute = membershipPath.exec(path);
-      const membershipRoute = memberRoute && (memberRoute[2]
-        ? method === 'PATCH' || method === 'DELETE'
-        : method === 'GET') ? memberRoute : null;
-      const projectRoute = projectPath.exec(path);
-      if (!organizationCreation && !invitationRoute && !membershipRoute && (!projectRoute ||
-          (method !== 'GET' && (method !== 'POST' || projectRoute[2])))) {
-        throw new HttpError(404, 'Route not found');
-      }
-
       const token = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(request.headers.authorization ?? '')?.[1];
       const userId = token && await authenticate(database, token);
       if (!userId) throw new HttpError(401, 'Authentication required');
 
-      if (organizationCreation) {
+      if (operation === 'createOrganization') {
         const { name } = await readBody(request, ['name']);
         send(response, 201, await createOrganization(database, userId, readName(name)));
         return;
       }
 
-      if (invitationRoute) {
+      if (operation === 'createInvitation' || operation === 'acceptInvitation') {
         response.setHeader('cache-control', 'no-store');
-        const [, orgId, acceptance] = invitationRoute;
         if (!isUuid(orgId)) throw new HttpError(404, 'Organization not found');
-        if (acceptance) {
+        if (operation === 'acceptInvitation') {
           const { token: invitationToken } = await readBody(request, ['token']);
           if (typeof invitationToken !== 'string' || invitationToken.length !== 43 || !tokenFormat.test(invitationToken)) {
             throw new HttpError(400, 'Expected a valid invitation token');
@@ -149,15 +165,15 @@ export function createApi(database: Database) {
         return;
       }
 
-      if (membershipRoute) {
+      if (operation === 'listMembers' || operation === 'changeMemberRole' || operation === 'removeMember') {
         response.setHeader('cache-control', 'no-store');
-        const [, orgId, memberId] = membershipRoute;
+        const memberId = resourceId;
         if (!isUuid(orgId)) throw new HttpError(404, 'Organization not found');
-        if (!memberId) {
+        if (operation === 'listMembers') {
           send(response, 200, await manageMemberships(database, userId, orgId, { kind: 'list' }));
         } else {
           if (!isUuid(memberId)) throw new HttpError(404, 'Member not found');
-          if (method === 'PATCH') {
+          if (operation === 'changeMemberRole') {
             const { role } = await readBody(request, ['role']);
             if (role !== 'admin' && role !== 'member') throw new HttpError(400, 'Role must be admin or member');
             send(response, 200, await manageMemberships(database, userId, orgId, { kind: 'changeRole', memberId, role }));
@@ -169,17 +185,17 @@ export function createApi(database: Database) {
         return;
       }
 
-      const [, orgId, projectId] = projectRoute!;
+      const projectId = resourceId;
       if (!isUuid(orgId)) throw new HttpError(404, 'Organization not found');
       if (projectId && !isUuid(projectId)) throw new HttpError(404, 'Project not found');
-      if (method === 'GET') {
-        const action = projectId ? { kind: 'read' as const, projectId } : { kind: 'list' as const };
+      if (operation === 'listProjects' || operation === 'readProject') {
+        const action = operation === 'readProject' ? { kind: 'read' as const, projectId } : { kind: 'list' as const };
         send(response, 200, await accessProjects(database, userId, orgId, action));
         return;
       }
 
       const { name, description = '' } = await readBody(request, ['name', 'description']);
-      if (typeof description !== 'string' || description.length > 2000 || description.includes('\0')) {
+      if (typeof description !== 'string' || [...description].length > 2000 || description.includes('\0')) {
         throw new HttpError(400, 'Description must contain at most 2000 characters');
       }
       const action = { kind: 'create' as const, name: readName(name), description };

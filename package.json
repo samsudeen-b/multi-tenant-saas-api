@@ -6,7 +6,7 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node src/server.ts",
-    "test": "node --test test/http.test.ts",
+    "test": "node --test test/http.test.ts test/openapi.test.ts",
     "test:postgres": "node --test test/postgres.test.ts",
     "typecheck": "tsc --noEmit"
   },

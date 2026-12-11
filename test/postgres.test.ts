@@ -199,6 +199,25 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
       ['Missing owner membership', ownerA]), { code: '23503' });
   });
 
+  await t.test('versioned writes store names and descriptions at the Unicode limits', async () => {
+    const name = '😀'.repeat(200);
+    const description = '😀'.repeat(2_000);
+    const organization = await api.request<{ id: string; name: string }>(
+      tokenA, '/v1/organizations', 'POST', { name: `  ${name}  ` },
+    );
+    assert.equal(organization.status, 201);
+    assert.equal(organization.body.name, name);
+
+    const path = `/v1${projects(organization.body.id)}`;
+    const project = await api.request<{ id: string; name: string; description: string }>(
+      tokenA, path, 'POST', { name: `  ${name}  `, description },
+    );
+    assert.equal(project.status, 201);
+    assert.equal(project.body.name, name);
+    assert.equal(project.body.description, description);
+    assert.deepEqual(await api.request(tokenA, `${path}/${project.body.id}`), { status: 200, body: project.body });
+  });
+
   await t.test('only owners manage their own memberships and the last owner is protected', async () => {
     await asUser(ownerA, insertMembership, [orgA, shared, 'admin']);
     await asUser(ownerB, insertMembership, [orgB, shared, 'member']);
