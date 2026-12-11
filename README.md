@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS API
 
-Register with an email and password, then sign in to create organizations and access their projects. Owners can invite registered users to join as admins or members. A user can belong to multiple organizations and have a different role in each.
+Register with an email and password, then sign in to create organizations and access their projects. Owners can invite registered users as admins or members, list current members, change their roles, and remove them. A user can belong to multiple organizations and have a different role in each.
 
 ## Local setup
 
@@ -56,9 +56,13 @@ Apply the invitation migration once before starting the Milestone 2B API. For a 
 psql -X -v ON_ERROR_STOP=1 -f db/migrations/002b_organization_invitations.sql
 ```
 
+## Upgrade from Milestone 2B
+
+Membership management uses the existing schema. Deploy the updated API after applying the Milestone 2B migration.
+
 ## API endpoints
 
-Send `Content-Type: application/json` for POST requests. Standard email addresses are trimmed and lowercased. For a legacy address outside the registration format, use the email exactly as stored when signing in or creating an invitation. Registration accepts passwords of 15 to 128 characters and preserves whitespace in passwords. Sign-in returns a bearer token and its UTC expiration time. Send the token in `Authorization: Bearer <token>` when accessing protected routes.
+Send `Content-Type: application/json` for POST and PATCH requests. Standard email addresses are trimmed and lowercased. For a legacy address outside the registration format, use the email exactly as stored when signing in or creating an invitation. Registration accepts passwords of 15 to 128 characters and preserves whitespace in passwords. Sign-in returns a bearer token and its UTC expiration time. Send the token in `Authorization: Bearer <token>` when accessing protected routes.
 
 | Method and path | Access | Request body | Success response |
 | --- | --- | --- | --- |
@@ -67,6 +71,9 @@ Send `Content-Type: application/json` for POST requests. Standard email addresse
 | `POST /organizations` | Any authenticated user. The creator becomes the owner. | `{"name":"Example organization"}` | `201` with `id` and `name` |
 | `POST /organizations/:orgId/invitations` | Current owner of the organization | `{"email":"invitee@example.test","role":"member"}` | `201` with `token` and `expires_at` |
 | `POST /organizations/:orgId/invitations/accept` | Signed-in account named by the invitation | `{"token":"<invitation token>"}` | `200` with `organization_id`, `user_id`, and `role` |
+| `GET /organizations/:orgId/members` | Current owner of the organization | — | `200` with an array of memberships sorted by `user_id`, including the owner |
+| `PATCH /organizations/:orgId/members/:userId` | Current owner of the organization | `{"role":"admin"}` | `200` with the updated membership |
+| `DELETE /organizations/:orgId/members/:userId` | Current owner of the organization | — | `204` with an empty body |
 | `POST /organizations/:orgId/projects` | Owner or admin of the organization | `{"name":"Example project","description":"Optional text"}` | `201` with the project |
 | `GET /organizations/:orgId/projects` | Any member of the organization | — | `200` with an array of projects |
 | `GET /organizations/:orgId/projects/:projectId` | Any member of the organization | — | `200` with the project |
@@ -74,6 +81,8 @@ Send `Content-Type: application/json` for POST requests. Standard email addresse
 Organization and project names are trimmed and must contain 1–200 characters. The project description defaults to an empty string and accepts up to 2,000 characters. Each project includes `id`, `organization_id`, `name`, and `description`.
 
 Registration returns `409` for a duplicate email. Login returns `401` with the same response for an unknown email or incorrect password. Protected routes return `401` for missing, invalid, or expired tokens, `403` for an insufficient role, and `404` when the organization is outside the caller's memberships or the project is absent from the requested organization.
+
+Each listed or updated membership includes `organization_id`, `user_id`, and `role`. PATCH accepts `admin` or `member` and returns `400` for other roles. PATCH and DELETE return `404` if the target lacks a membership in the requested organization and `409` if the target is its owner. Ownership transfer is outside this milestone.
 
 Registration and login share a per-server limit of two active requests and eight waiting requests after body validation. Excess requests receive `503 Service Unavailable` with `Retry-After: 1`. Unknown accounts still go through password derivation.
 
@@ -90,7 +99,7 @@ Creation returns `404` for an unregistered address and `409` for an existing mem
 - Passwords are stored as scrypt hashes with a fresh random salt for each registration.
 - Each sign-in generates a random 32-byte bearer token that expires after 24 hours. PostgreSQL stores its SHA-256 digest, user ID, and expiration time. Each protected request checks that digest and expiration in PostgreSQL.
 - The server cleans up expired sessions and invitations at startup and every minute. Each run deletes up to 1,000 expired rows from each table using its expiry index. Both kinds of token become unusable at expiration, even before cleanup runs.
-- Project requests check the caller's current membership and role in the organization named in the URL. Once membership removal commits, the same token receives `404` for that organization's project routes. Project lists filter by organization ID. Individual reads also filter by project ID.
+- Membership management and project requests check the caller's current membership and role in the organization named in the URL. Role changes apply to subsequent requests with the same token. Once membership removal commits, the same token receives `404` for that organization's membership and project routes and retains its permissions in the user's other organizations. Project lists filter by organization ID. Individual reads also filter by project ID.
 - Organization creation writes the organization and its owner membership in one transaction. A PostgreSQL trigger restricts membership changes to organization owners and prevents removal or demotion of the sole owner. Invitation acceptance applies the issuing owner's grant through the same trigger after checking the signed-in account and its current email.
 
 ## Tests

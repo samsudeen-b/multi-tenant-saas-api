@@ -165,6 +165,7 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
   const orgB = createdB.body.id;
   const projects = (id: string) => `${orgs}/${id}/projects`;
   const invitations = (id: string) => `${orgs}/${id}/invitations`;
+  const members = (id: string) => `${orgs}/${id}/members`;
   const invite = (ownerToken: string, orgId: string, email: string, role: string) =>
     api.request<{ token: string; expires_at: string }>(ownerToken, invitations(orgId), 'POST', { email, role });
   const accept = (inviteeToken: string, orgId: string, token: string) =>
@@ -247,6 +248,68 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
     assert.deepEqual(await api.request(sharedToken, projects(orgA)), { status: 200, body: [a.body] });
   });
 
+  await t.test('membership management enforces ownership and changes same-token access only in the requested organization', async () => {
+    const email = 'managed@example.test';
+    const managed = await registerAndLogin(email);
+    const grantedA = await invite(tokenA, orgA, email, 'admin');
+    const grantedB = await invite(tokenB, orgB, email, 'admin');
+    assert.equal(grantedA.status, 201);
+    assert.equal(grantedB.status, 201);
+    assert.equal((await accept(managed.token, orgA, grantedA.body.token)).status, 200);
+    assert.equal((await accept(managed.token, orgB, grantedB.body.token)).status, 200);
+
+    const target = `${members(orgA)}/${managed.id}`;
+    const memberRole = { role: 'member' };
+    for (const [method, path, body] of [
+      ['GET', members(orgA)], ['PATCH', target, memberRole], ['DELETE', target],
+    ] as const) {
+      assert.equal((await api.request(undefined, path, method, body)).status, 401);
+      assert.equal((await api.request(managed.token, path, method, body)).status, 403);
+      assert.equal((await api.request(sharedToken, path, method, body)).status, 403);
+      assert.equal((await api.request(tokenB, path, method, body)).status, 404);
+    }
+
+    const membership = (organization_id: string, user_id: string, role: string) => ({ organization_id, user_id, role });
+    assert.deepEqual(await api.request(tokenA, members(orgA)), {
+      status: 200,
+      body: [membership(orgA, ownerA, 'owner'), membership(orgA, managed.id, 'admin'), membership(orgA, shared, 'member')]
+        .sort((a, b) => a.user_id.localeCompare(b.user_id)),
+    });
+    const owner = `${members(orgA)}/${ownerA.toUpperCase()}`;
+    assert.equal((await api.request(tokenA, owner, 'PATCH', memberRole)).status, 409);
+    assert.equal((await api.request(tokenA, owner, 'DELETE')).status, 409);
+    assert.equal((await api.request(tokenA, target, 'PATCH', { role: 'owner' })).status, 400);
+    assert.equal((await api.request(tokenA, `${members(orgA)}/${ownerB}`, 'PATCH', memberRole)).status, 404);
+    assert.equal((await api.request(tokenA, `${members(orgA)}/${ownerB}`, 'DELETE')).status, 404);
+
+    const project = await api.request<{ id: string }>(managed.token, projects(orgA), 'POST', { name: 'Before demotion' });
+    assert.equal(project.status, 201);
+    assert.deepEqual(await api.request(tokenA, target, 'PATCH', memberRole), {
+      status: 200, body: membership(orgA, managed.id, 'member'),
+    });
+    assert.equal((await api.request(managed.token, projects(orgA), 'POST', { name: 'After demotion' })).status, 403);
+    assert.equal((await api.request(managed.token, `${projects(orgA)}/${project.body.id}`)).status, 200);
+    assert.deepEqual(await api.request(tokenA, target, 'PATCH', { role: 'admin' }), {
+      status: 200, body: membership(orgA, managed.id, 'admin'),
+    });
+    assert.equal((await api.request(managed.token, projects(orgA), 'POST', { name: 'After promotion' })).status, 201);
+
+    assert.deepEqual(await api.request(tokenA, target, 'DELETE'), { status: 204, body: undefined });
+    assert.equal((await api.request(tokenA, target, 'PATCH', memberRole)).status, 404);
+    assert.equal((await api.request(tokenA, target, 'DELETE')).status, 404);
+    assert.equal((await api.request(managed.token, members(orgA))).status, 404);
+    assert.equal((await api.request(managed.token, projects(orgA))).status, 404);
+    assert.equal((await api.request(managed.token, `${projects(orgA)}/${project.body.id}`)).status, 404);
+    assert.equal((await api.request(managed.token, projects(orgA), 'POST', { name: 'After removal' })).status, 404);
+    assert.equal((await api.request(managed.token, projects(orgB), 'POST', { name: 'Still an admin' })).status, 201);
+    assert.deepEqual((await database.query(
+      'SELECT organization_id, user_id, role FROM memberships WHERE user_id = $1', [managed.id],
+    )).rows, [membership(orgB, managed.id, 'admin')]);
+    assert.deepEqual((await database.query(
+      "SELECT organization_id, user_id, role FROM memberships WHERE organization_id = $1 AND role = 'owner'", [orgA],
+    )).rows, [membership(orgA, ownerA, 'owner')]);
+  });
+
   await t.test('only owners invite registered users and only the addressed account can accept in the issuing tenant', async () => {
     const email = 'invited-admin@example.test';
     const invitee = await registerAndLogin(email);
@@ -299,7 +362,7 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
     assert.deepEqual(await accept(invitee.token, orgA, first.body.token), {
       status: 200, body: { organization_id: orgA, user_id: invitee.id, role: 'member' },
     });
-    await asUser(ownerA, removeMembership, [orgA, invitee.id]);
+    assert.equal((await api.request(tokenA, `${members(orgA)}/${invitee.id}`, 'DELETE')).status, 204);
     assert.deepEqual(await accept(invitee.token, orgA, sibling.body.token), unavailable);
     assert.equal((await api.request(invitee.token, projects(orgA))).status, 404);
     assert.equal((await accept(invitee.token, orgB, otherTenant.body.token)).status, 200);

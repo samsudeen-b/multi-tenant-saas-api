@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticate, login, readPassword, register } from './auth.ts';
-import { acceptInvitation, accessProjects, createInvitation, createOrganization, HttpError, isUuid } from './store.ts';
+import { acceptInvitation, accessProjects, createInvitation, createOrganization, HttpError, isUuid, manageMemberships } from './store.ts';
 import type { Database } from './store.ts';
 import { tokenFormat } from './tokens.ts';
 
 const projectPath = /^\/organizations\/([^/]+)\/projects(?:\/([^/]+))?$/;
 const invitationPath = /^\/organizations\/([^/]+)\/invitations(\/accept)?$/;
+const membershipPath = /^\/organizations\/([^/]+)\/members(?:\/([^/]+))?$/;
 const emailLocalPart = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
 const emailDomainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -110,8 +111,12 @@ export function createApi(database: Database) {
 
       const organizationCreation = method === 'POST' && path === '/organizations';
       const invitationRoute = method === 'POST' && invitationPath.exec(path);
+      const memberRoute = membershipPath.exec(path);
+      const membershipRoute = memberRoute && (memberRoute[2]
+        ? method === 'PATCH' || method === 'DELETE'
+        : method === 'GET') ? memberRoute : null;
       const projectRoute = projectPath.exec(path);
-      if (!organizationCreation && !invitationRoute && (!projectRoute ||
+      if (!organizationCreation && !invitationRoute && !membershipRoute && (!projectRoute ||
           (method !== 'GET' && (method !== 'POST' || projectRoute[2])))) {
         throw new HttpError(404, 'Route not found');
       }
@@ -140,6 +145,26 @@ export function createApi(database: Database) {
           const { email, role } = await readBody(request, ['email', 'role']);
           if (role !== 'admin' && role !== 'member') throw new HttpError(400, 'Role must be admin or member');
           send(response, 201, await createInvitation(database, userId, orgId, readEmail(email, false), role));
+        }
+        return;
+      }
+
+      if (membershipRoute) {
+        response.setHeader('cache-control', 'no-store');
+        const [, orgId, memberId] = membershipRoute;
+        if (!isUuid(orgId)) throw new HttpError(404, 'Organization not found');
+        if (!memberId) {
+          send(response, 200, await manageMemberships(database, userId, orgId, { kind: 'list' }));
+        } else {
+          if (!isUuid(memberId)) throw new HttpError(404, 'Member not found');
+          if (method === 'PATCH') {
+            const { role } = await readBody(request, ['role']);
+            if (role !== 'admin' && role !== 'member') throw new HttpError(400, 'Role must be admin or member');
+            send(response, 200, await manageMemberships(database, userId, orgId, { kind: 'changeRole', memberId, role }));
+          } else {
+            await manageMemberships(database, userId, orgId, { kind: 'remove', memberId });
+            response.writeHead(204).end();
+          }
         }
         return;
       }

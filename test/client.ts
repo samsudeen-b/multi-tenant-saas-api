@@ -21,7 +21,8 @@ export async function startApi(database: Database) {
       const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
         method, headers, body: body && JSON.stringify(body),
       });
-      return { status: response.status, body: await response.json() as ResponseBody };
+      const bodyText = await response.text();
+      return { status: response.status, body: (bodyText ? JSON.parse(bodyText) : undefined) as ResponseBody };
     },
   };
 }

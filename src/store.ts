@@ -82,9 +82,46 @@ async function requireMembership(connection: Connection, userId: string, orgId: 
   return membership;
 }
 
-type InvitationRole = 'admin' | 'member';
+type AssignableRole = 'admin' | 'member';
 
-export function createInvitation(database: Database, userId: string, orgId: string, email: string, role: InvitationRole) {
+type MembershipAction =
+  | { kind: 'list' }
+  | { kind: 'changeRole'; memberId: string; role: AssignableRole }
+  | { kind: 'remove'; memberId: string };
+
+export function manageMemberships(database: Database, userId: string, orgId: string, action: MembershipAction) {
+  return transaction(database, async (connection) => {
+    const membership = await requireMembership(connection, userId, orgId);
+    if (membership.role !== 'owner') throw new HttpError(403, 'Membership management requires an owner');
+
+    if (action.kind === 'list') {
+      const { rows } = await connection.query(
+        'SELECT organization_id, user_id, role FROM memberships WHERE organization_id = $1 ORDER BY user_id',
+        [orgId],
+      );
+      return rows;
+    }
+
+    // The database permits only one owner, which is the requester on this path.
+    if (action.memberId.toLowerCase() === userId) throw new HttpError(409, 'The last owner cannot be changed or removed');
+
+    await connection.query("SELECT set_config('app.user_id', $1, true)", [userId]);
+    const { rows: [changed] } = action.kind === 'changeRole'
+      ? await connection.query(
+        `UPDATE memberships SET role = $3 WHERE organization_id = $1 AND user_id = $2
+         RETURNING organization_id, user_id, role`,
+        [orgId, action.memberId, action.role],
+      )
+      : await connection.query(
+        'DELETE FROM memberships WHERE organization_id = $1 AND user_id = $2 RETURNING user_id',
+        [orgId, action.memberId],
+      );
+    if (!changed) throw new HttpError(404, 'Member not found');
+    return changed;
+  });
+}
+
+export function createInvitation(database: Database, userId: string, orgId: string, email: string, role: AssignableRole) {
   return transaction(database, async (connection) => {
     const membership = await requireMembership(connection, userId, orgId);
     if (membership.role !== 'owner') throw new HttpError(403, 'Invitation creation requires an owner');
@@ -121,7 +158,7 @@ export function acceptInvitation(database: Database, userId: string, orgId: stri
     );
     if (!invitee) throw unavailable;
 
-    const { rows: [invitation] } = await connection.query<{ invited_by: string; role: InvitationRole }>(
+    const { rows: [invitation] } = await connection.query<{ invited_by: string; role: AssignableRole }>(
       `SELECT invitation.invited_by, invitation.role
        FROM organization_invitations AS invitation
        JOIN users AS invitee ON invitee.id = invitation.invitee_user_id AND invitee.email = invitation.email

@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS API Plan
 
-Milestone 2B adds organization invitations to the registration, sign-in, organizations, and tenant-scoped projects delivered in Milestone 2A.
+Milestone 2C adds organization membership management to the invitations delivered in Milestone 2B and the registration, sign-in, organizations, and tenant-scoped projects delivered in Milestone 2A.
 
 ## Authentication
 
@@ -41,6 +41,18 @@ Issuance and acceptance serialize on the recipient's account row. Acceptance loc
 
 Invitation cleanup runs at startup and every minute. Each run deletes up to 1,000 expired invitations using the expiry index. Acceptance rejects expired invitations before cleanup runs.
 
+## Membership management
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /organizations/:orgId/members` | Returns `200` with the organization's memberships, including the owner, sorted by user ID. |
+| `PATCH /organizations/:orgId/members/:userId` | Assigns `admin` or `member` and returns `200` with the updated membership. |
+| `DELETE /organizations/:orgId/members/:userId` | Removes the membership and returns `204`. |
+
+Each operation requires the caller's current `owner` role in the named organization. Admins and members receive `403`. Callers without a membership and mutation targets absent from the named organization receive `404`. PATCH and DELETE return `409` for the sole owner. Ownership transfer is deferred.
+
+Role changes and removals apply on subsequent requests as soon as the transaction commits. The user's bearer token continues to work in their other organizations. The existing trigger and constraints protect ownership, so no schema migration is required.
+
 ## PostgreSQL tables
 
 | Table | Main fields and constraints |
@@ -54,8 +66,8 @@ Invitation cleanup runs at startup and every minute. Each run deletes up to 1,00
 
 ## Verification
 
-- `npm test` checks HTTP authentication, organization and project routes, and invitation permissions, expiry, reuse, concurrent acceptance responses, and tenant scope with a database test double.
-- `npm run test:postgres` checks authentication and session persistence, ownership safeguards, and tenant isolation using real sign-ins. Invitation cases cover owner and recipient checks, digest-only storage, expiry before bounded cleanup, role enforcement, sibling invalidation after membership removal, rollback on a failed membership insert, and concurrent acceptance.
+- `npm test` checks HTTP authentication, organization and project routes, invitation behavior, and membership authorization, last-owner protection, and tenant isolation with a database test double.
+- `npm run test:postgres` checks authentication and session persistence, ownership safeguards, and tenant isolation using real sign-ins. Membership cases exercise owner-only listing and mutation, last-owner protection, and same-token access after promotion, demotion, and removal in one organization. Invitation cases cover owner and recipient checks, digest-only storage, expiry before bounded cleanup, role enforcement, sibling invalidation after membership removal, rollback on a failed membership insert, and concurrent acceptance.
 - `npm run typecheck` checks the API and tests with TypeScript.
 
 See [README.md](README.md) for local setup, schema migration, and test database configuration.

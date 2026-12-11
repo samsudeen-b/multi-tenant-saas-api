@@ -199,6 +199,94 @@ test('public auth shares two active slots and eight waiting slots', { timeout: 3
   assert.equal((await login()).status, 401);
 });
 
+test('membership routes check current roles and scope every operation to the requested organization', async (t) => {
+  const orgId = randomUUID();
+  const otherOrgId = randomUUID();
+  const ownerId = randomUUID();
+  const memberId = randomUUID();
+  const otherOwnerId = randomUUID();
+  const ownerToken = newToken();
+  const memberToken = newToken();
+  const otherOwnerToken = newToken();
+  const sessions = new Map([[digest(ownerToken), ownerId], [digest(memberToken), memberId],
+    [digest(otherOwnerToken), otherOwnerId]]);
+  const memberships = [
+    { organization_id: orgId, user_id: ownerId, role: 'owner' },
+    { organization_id: orgId, user_id: memberId, role: 'admin' },
+    { organization_id: otherOrgId, user_id: otherOwnerId, role: 'owner' },
+    { organization_id: otherOrgId, user_id: memberId, role: 'member' },
+  ];
+  const connection: Connection = {
+    async query<Row extends Record<string, unknown>>(sql: string, values: string[] = []) {
+      let rows: Record<string, unknown>[] = [];
+      if (sql.startsWith('SELECT user_id FROM auth_tokens')) {
+        const user_id = sessions.get(values[0]);
+        if (user_id) rows = [{ user_id }];
+      } else if (sql.startsWith('SELECT role FROM memberships')) {
+        const [org, user] = values;
+        const membership = memberships.find((row) => row.organization_id === org && row.user_id === user);
+        if (membership) rows = [{ role: membership.role }];
+      } else if (sql.startsWith('SELECT organization_id, user_id, role FROM memberships')) {
+        assert.match(sql, /WHERE organization_id = \$1/);
+        rows = memberships.filter((row) => row.organization_id === values[0]);
+      } else if (/^(UPDATE memberships|DELETE FROM memberships)/.test(sql)) {
+        assert.match(sql, /WHERE organization_id = \$1 AND user_id = \$2/);
+        const [org, user, role] = values;
+        const index = memberships.findIndex((row) => row.organization_id === org && row.user_id === user);
+        if (index !== -1) {
+          assert.notEqual(memberships[index].role, 'owner');
+          if (role) {
+            memberships[index].role = role;
+            rows = [memberships[index]];
+          } else {
+            rows = memberships.splice(index, 1);
+          }
+        }
+      } else if (sql.startsWith("SELECT set_config('app.user_id'")) {
+        assert.deepEqual(values, [ownerId]);
+      } else {
+        assert.match(sql, /^(BEGIN|COMMIT|ROLLBACK|SELECT id, organization_id, name, description FROM projects)/);
+      }
+      return { rows: rows as Row[] };
+    },
+    release() {},
+  };
+  const api = await startApi({ async connect() { return connection; } });
+  t.after(api.close);
+
+  const members = `/organizations/${orgId}/members`;
+  const member = `${members}/${memberId}`;
+  const role = { role: 'member' };
+  for (const [method, path, body] of [
+    ['GET', members], ['PATCH', member, role], ['DELETE', member],
+  ] as const) {
+    assert.equal((await api.request(undefined, path, method, body)).status, 401);
+    assert.equal((await api.request(memberToken, path, method, body)).status, 403);
+    assert.equal((await api.request(otherOwnerToken, path, method, body)).status, 404);
+  }
+
+  assert.deepEqual(await api.request(ownerToken, members), { status: 200, body: memberships.slice(0, 2) });
+  const owner = `${members}/${ownerId.toUpperCase()}`;
+  assert.equal((await api.request(ownerToken, owner, 'PATCH', role)).status, 409);
+  assert.equal((await api.request(ownerToken, owner, 'DELETE')).status, 409);
+  assert.equal((await api.request(ownerToken, member, 'PATCH', { role: 'owner' })).status, 400);
+  assert.equal((await api.request(ownerToken, member, 'PATCH', { ...role, organization_id: otherOrgId })).status, 400);
+  assert.equal((await api.request(ownerToken, `${members}/${otherOwnerId}`, 'PATCH', role)).status, 404);
+  assert.equal((await api.request(ownerToken, `${members}/${otherOwnerId}`, 'DELETE')).status, 404);
+  assert.deepEqual(await api.request(ownerToken, member, 'PATCH', role), {
+    status: 200, body: { organization_id: orgId, user_id: memberId, role: 'member' },
+  });
+  assert.equal((await api.request(memberToken, members)).status, 403);
+  assert.deepEqual(await api.request(ownerToken, member, 'DELETE'), { status: 204, body: undefined });
+  assert.equal((await api.request(ownerToken, member, 'DELETE')).status, 404);
+  assert.equal((await api.request(memberToken, members)).status, 404);
+  assert.equal((await api.request(memberToken, `/organizations/${orgId}/projects`)).status, 404);
+  assert.equal((await api.request(memberToken, `/organizations/${otherOrgId}/projects`)).status, 200);
+  assert.deepEqual(await api.request(ownerToken, members), {
+    status: 200, body: [{ organization_id: orgId, user_id: ownerId, role: 'owner' }],
+  });
+});
+
 test('invitation routes enforce authentication, owner permissions, recipient, expiry, and tenant scope', async (t) => {
   const orgId = randomUUID();
   const otherOrgId = randomUUID();
