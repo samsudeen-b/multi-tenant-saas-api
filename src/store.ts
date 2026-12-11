@@ -23,6 +23,15 @@ export function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 }
 
+export async function query<Row extends Record<string, unknown>>(database: Database, sql: string, values: string[]) {
+  const connection = await database.connect();
+  try {
+    return await connection.query<Row>(sql, values);
+  } finally {
+    connection.release();
+  }
+}
+
 async function transaction<T>(database: Database, work: (connection: Connection) => Promise<T>): Promise<T> {
   const connection = await database.connect();
   let unusable: Error | undefined;

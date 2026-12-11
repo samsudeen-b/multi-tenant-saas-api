@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { deleteExpiredTokens, expiredTokenBatchSize } from '../src/session-cleanup.ts';
+import { createOrganization } from '../src/store.ts';
 import { startApi } from './client.ts';
 
-test('PostgreSQL schema and tenant isolation through HTTP', async (t) => {
+test('PostgreSQL authentication, schema safeguards, and tenant isolation through HTTP', async (t) => {
   const connectionString = process.env.TEST_DATABASE_URL;
   assert.ok(connectionString, 'Set TEST_DATABASE_URL to a PostgreSQL test database');
   const schema = `test_${randomUUID().replaceAll('-', '')}`;
@@ -22,20 +27,133 @@ test('PostgreSQL schema and tenant isolation through HTTP', async (t) => {
   await admin.query(`CREATE SCHEMA ${schema}`);
   await database.query(await readFile(new URL('../db/schema.sql', import.meta.url), 'utf8'));
 
-  const ownerA = randomUUID();
-  const ownerB = randomUUID();
-  const shared = randomUUID();
-  const other = randomUUID();
-  await database.query(`INSERT INTO users (id, email, password_hash) VALUES
-    ($1, 'a@example.test', 'fixture'), ($2, 'b@example.test', 'fixture'),
-    ($3, 'shared@example.test', 'fixture'), ($4, 'other@example.test', 'fixture')`,
-  [ownerA, ownerB, shared, other]);
-
-  const api = await startApi(database, [ownerA, ownerB, shared, other]);
+  const api = await startApi(database);
   t.after(api.close);
   const orgs = '/organizations';
-  const createdA = await api.request<{ id: string }>(ownerA, orgs, 'POST', { name: 'Organization A' });
-  const createdB = await api.request<{ id: string }>(ownerB, orgs, 'POST', { name: 'Organization B' });
+  const password = 'A PostgreSQL test passphrase';
+  const register = (email: string) => api.request<{ id: string; email: string }>(
+    undefined, '/auth/register', 'POST', { email, password },
+  );
+  const login = (email: string, candidate = password) => api.request<{ token: string; expires_at: string }>(
+    undefined, '/auth/login', 'POST', { email, password: candidate },
+  );
+  async function registerAndLogin(email: string) {
+    const registered = await register(email);
+    assert.equal(registered.status, 201);
+    const loggedIn = await login(email);
+    assert.equal(loggedIn.status, 200);
+    return { id: registered.body.id, token: loggedIn.body.token };
+  }
+
+  await t.test('registration stores distinct salted passwords and handles simultaneous duplicate emails', async () => {
+    const attempts = await Promise.all([register(' Sign-In@Example.test '), register('sign-in@example.test')]);
+    assert.deepEqual(attempts.map(({ status }) => status).sort(), [201, 409]);
+    assert.equal(attempts.find(({ status }) => status === 201)?.body.email, 'sign-in@example.test');
+    assert.equal((await register('same-password@example.test')).status, 201);
+    const { rows } = await database.query('SELECT email, password_hash FROM users ORDER BY email');
+    assert.deepEqual(rows.map(({ email }) => email), ['same-password@example.test', 'sign-in@example.test']);
+    for (const row of rows) assert.match(row.password_hash, /^scrypt-v1\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
+    assert.notEqual(rows[0].password_hash.split('$')[1], rows[1].password_hash.split('$')[1]);
+  });
+
+  await t.test('login stores only digests and expires each bearer token independently', async () => {
+    const email = 'sign-in@example.test';
+    await database.query("INSERT INTO users (email, password_hash) VALUES ('legacy@example.test', 'bearer-only')");
+    const invalid = { status: 401, body: { error: 'Invalid email or password' } };
+    assert.deepEqual(await login(email, 'wrong'), invalid);
+    assert.deepEqual(await login('unknown@example.test'), invalid);
+    assert.deepEqual(await login('legacy@example.test', 'bearer-only'), invalid);
+    assert.deepEqual((await database.query('SELECT token_hash FROM auth_tokens')).rows, []);
+
+    const first = await login(' Sign-in@EXAMPLE.test ');
+    const second = await login(email);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    const { token, expires_at } = first.body;
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(second.body.token, token);
+    const hash = createHash('sha256').update(token).digest('hex');
+    const { rows: [session] } = await database.query(`SELECT token_hash, email, expires_at,
+      expires_at BETWEEN statement_timestamp() + interval '23 hours' AND statement_timestamp() + interval '24 hours' AS valid_expiry
+      FROM auth_tokens JOIN users ON users.id = auth_tokens.user_id WHERE token_hash = $1`, [hash]);
+    assert.equal(session.token_hash, hash);
+    assert.equal(session.email, email);
+    assert.equal(session.expires_at.toISOString(), expires_at);
+    assert.equal(session.valid_expiry, true);
+    assert.equal((await api.request(token, orgs, 'POST', { name: 'Before expiry' })).status, 201);
+    await database.query("UPDATE auth_tokens SET expires_at = statement_timestamp() - interval '1 second' WHERE token_hash = $1", [hash]);
+    assert.equal((await api.request(token, orgs, 'POST', { name: 'After expiry' })).status, 401);
+    assert.deepEqual((await database.query('SELECT token_hash FROM auth_tokens WHERE token_hash = $1', [hash])).rows,
+      [{ token_hash: hash }]);
+    assert.equal((await api.request(second.body.token, orgs, 'POST', { name: 'Independent session' })).status, 201);
+  });
+
+  await t.test('cleanup deletes at most one batch of expired tokens and keeps active sessions', async () => {
+    await deleteExpiredTokens(database);
+    const { rows: [user] } = await database.query('SELECT id FROM users WHERE email = $1', ['sign-in@example.test']);
+    await database.query(`INSERT INTO auth_tokens (token_hash, user_id, expires_at)
+      SELECT lpad(to_hex(i), 64, '0'), $1, statement_timestamp() - i * interval '1 second'
+      FROM generate_series(1, $2::integer) AS i`, [user.id, expiredTokenBatchSize + 1]);
+    const active = (await database.query('SELECT token_hash FROM auth_tokens WHERE expires_at > statement_timestamp()')).rows;
+    assert.ok(active.length > 0);
+
+    assert.equal(await deleteExpiredTokens(database), expiredTokenBatchSize);
+    assert.deepEqual((await database.query('SELECT token_hash FROM auth_tokens WHERE expires_at <= statement_timestamp()')).rows,
+      [{ token_hash: '1'.padStart(64, '0') }]);
+    assert.equal(await deleteExpiredTokens(database), 1);
+    assert.equal(await deleteExpiredTokens(database), 0);
+    assert.deepEqual((await database.query('SELECT token_hash FROM auth_tokens')).rows, active);
+  });
+
+  await t.test('the operator command sets a password once and preserves an existing owner’s access', async () => {
+    const ownerId = randomUUID();
+    const email = 'legacy-owner@localhost';
+    const legacyPassword = '  An updated passphrase 🎵  ';
+    await database.query('INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)',
+      [ownerId, email, 'bearer-only']);
+    const organization = await createOrganization(database, ownerId, 'Existing organization');
+    assert.equal((await login(email, legacyPassword)).status, 401);
+
+    const operatorDatabaseUrl = new URL(connectionString);
+    operatorDatabaseUrl.searchParams.set('options', `-c search_path=${schema}`);
+    async function setup(password: string) {
+      const entry = fileURLToPath(new URL('../src/setup-legacy-password.ts', import.meta.url));
+      const child = spawn(process.execPath, [entry, ownerId], {
+        env: { ...process.env, DATABASE_URL: operatorDatabaseUrl.href },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let output = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+      child.stderr.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+      child.stdin.end(`${password}\r\n`);
+      const [status] = await once(child, 'close');
+      assert.ok(!output.includes(password));
+      return { status, output };
+    }
+
+    assert.deepEqual(await setup(legacyPassword), { status: 0, output: `Password set for user ${ownerId}.\n` });
+    const replacement = 'Another valid passphrase';
+    assert.deepEqual(await setup(replacement), {
+      status: 1, output: 'No user with that UUID has a bearer-only password placeholder.\n',
+    });
+    assert.equal((await login(email, replacement)).status, 401);
+    const signedIn = await login(email, legacyPassword);
+    assert.equal(signedIn.status, 200);
+    const projectPath = `${orgs}/${organization.id}/projects`;
+    assert.equal((await api.request(signedIn.body.token, projectPath, 'POST', { name: 'Existing owner project' })).status, 201);
+    assert.deepEqual((await database.query('SELECT user_id, role FROM memberships WHERE organization_id = $1',
+      [organization.id])).rows, [{ user_id: ownerId, role: 'owner' }]);
+    const hash = createHash('sha256').update(signedIn.body.token).digest('hex');
+    assert.deepEqual((await database.query('SELECT user_id FROM auth_tokens WHERE token_hash = $1',
+      [hash])).rows, [{ user_id: ownerId }]);
+  });
+
+  const { id: ownerA, token: tokenA } = await registerAndLogin('a@example.test');
+  const { id: ownerB, token: tokenB } = await registerAndLogin('b@example.test');
+  const { id: shared, token: sharedToken } = await registerAndLogin('shared@example.test');
+  const { id: other } = await registerAndLogin('other@example.test');
+  const createdA = await api.request<{ id: string }>(tokenA, orgs, 'POST', { name: 'Organization A' });
+  const createdB = await api.request<{ id: string }>(tokenB, orgs, 'POST', { name: 'Organization B' });
   assert.equal(createdA.status, 201);
   assert.equal(createdB.status, 201);
   const orgA = createdA.body.id;
@@ -89,27 +207,32 @@ test('PostgreSQL schema and tenant isolation through HTTP', async (t) => {
 
   await t.test('project access checks both the active organization and the current role', async () => {
     type Project = { id: string; organization_id: string };
-    const a = await api.request<Project>(shared, projects(orgA), 'POST', { name: 'Project A' });
-    const b = await api.request<Project>(ownerB, projects(orgB), 'POST', { name: 'Project B' });
+    const a = await api.request<Project>(sharedToken, projects(orgA), 'POST', { name: 'Project A' });
+    const b = await api.request<Project>(tokenB, projects(orgB), 'POST', { name: 'Project B' });
     assert.equal(a.status, 201);
     assert.equal(b.status, 201);
     assert.equal(a.body.organization_id, orgA);
     assert.equal(b.body.organization_id, orgB);
-    assert.deepEqual(await api.request(shared, projects(orgA)), { status: 200, body: [a.body] });
-    assert.deepEqual(await api.request(shared, projects(orgB)), { status: 200, body: [b.body] });
-    assert.deepEqual(await api.request(shared, `${projects(orgB)}/${b.body.id}`), { status: 200, body: b.body });
-    const absent = await api.request(shared, `${projects(orgA)}/${randomUUID()}`);
+    assert.deepEqual(await api.request(sharedToken, projects(orgA)), { status: 200, body: [a.body] });
+    assert.deepEqual(await api.request(sharedToken, projects(orgB)), { status: 200, body: [b.body] });
+    assert.deepEqual(await api.request(sharedToken, `${projects(orgB)}/${b.body.id}`), { status: 200, body: b.body });
+    const absent = await api.request(sharedToken, `${projects(orgA)}/${randomUUID()}`);
     assert.equal(absent.status, 404);
-    assert.deepEqual(await api.request(shared, `${projects(orgA)}/${b.body.id}`), absent);
-    assert.equal((await api.request(ownerA, projects(orgB))).status, 404);
-    assert.equal((await api.request(ownerA, `${projects(orgB)}/${b.body.id}`)).status, 404);
-    assert.equal((await api.request(ownerA, projects(orgB), 'POST', { name: 'Forbidden' })).status, 404);
-    assert.equal((await api.request(shared, projects(orgB), 'POST', { name: 'Forbidden' })).status, 403);
-    assert.equal((await api.request(shared, projects(orgA), 'POST', { name: 'Override', organization_id: orgB })).status, 400);
-    assert.deepEqual(await api.request(shared, projects(orgA)), { status: 200, body: [a.body] });
-    assert.deepEqual(await api.request(shared, projects(orgB)), { status: 200, body: [b.body] });
+    assert.deepEqual(await api.request(sharedToken, `${projects(orgA)}/${b.body.id}`), absent);
+    assert.equal((await api.request(tokenA, projects(orgB))).status, 404);
+    assert.equal((await api.request(tokenA, `${projects(orgB)}/${b.body.id}`)).status, 404);
+    assert.equal((await api.request(tokenA, projects(orgB), 'POST', { name: 'Forbidden' })).status, 404);
+    assert.equal((await api.request(sharedToken, projects(orgB), 'POST', { name: 'Forbidden' })).status, 403);
+    assert.equal((await api.request(sharedToken, projects(orgA), 'POST', { name: 'Override', organization_id: orgB })).status, 400);
+    assert.deepEqual(await api.request(sharedToken, projects(orgA)), { status: 200, body: [a.body] });
+    assert.deepEqual(await api.request(sharedToken, projects(orgB)), { status: 200, body: [b.body] });
+    await asUser(ownerA, changeRole, [orgA, shared, 'member']);
+    assert.equal((await api.request(sharedToken, projects(orgA), 'POST', { name: 'After demotion' })).status, 403);
     await asUser(ownerB, removeMembership, [orgB, shared]);
-    assert.equal((await api.request(shared, projects(orgB))).status, 404);
+    assert.equal((await api.request(sharedToken, projects(orgB))).status, 404);
+    assert.equal((await api.request(sharedToken, `${projects(orgB)}/${b.body.id}`)).status, 404);
+    assert.equal((await api.request(sharedToken, projects(orgB), 'POST', { name: 'After removal' })).status, 404);
+    assert.deepEqual(await api.request(sharedToken, projects(orgA)), { status: 200, body: [a.body] });
   });
 
   await t.test('a failed owner membership insert leaves neither row behind', async () => {
@@ -126,7 +249,7 @@ test('PostgreSQL schema and tenant isolation through HTTP', async (t) => {
     const counts = `SELECT (SELECT count(*) FROM organizations) AS organizations,
                            (SELECT count(*) FROM memberships) AS memberships`;
     const before = (await database.query(counts)).rows;
-    assert.equal((await api.request(ownerA, orgs, 'POST', { name: 'Rollback probe' })).status, 500);
+    assert.equal((await api.request(tokenA, orgs, 'POST', { name: 'Rollback probe' })).status, 500);
     assert.deepEqual((await database.query(counts)).rows, before);
   });
 });
