@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS API Plan
 
-Milestone 2A delivers registration and sign-in alongside organization creation and tenant-scoped project creation, listing, and reading.
+Milestone 2B adds organization invitations to the registration, sign-in, organizations, and tenant-scoped projects delivered in Milestone 2A.
 
 ## Authentication
 
@@ -28,6 +28,19 @@ During a Milestone 1 upgrade, operators set passwords for existing `bearer-only`
 
 Every project request checks the current membership and role in PostgreSQL. Missing membership and out-of-scope project IDs return `404`. A member who lacks permission to create a project receives `403`. Role changes and removals take effect on subsequent requests with the same token after the change commits.
 
+## Invitations
+
+| Endpoint | Behavior |
+| --- | --- |
+| `POST /organizations/:orgId/invitations` | The current owner invites a registered email as `admin` or `member`. Returns `201` with a random token and its 24-hour expiry. |
+| `POST /organizations/:orgId/invitations/accept` | The addressed user signs in and submits the token in the JSON body. Returns `200` with the membership. |
+
+The creation response is the only time the raw token is returned. The owner shares it privately with the invitee for local testing. See [the local invitation flow](README.md#try-invitations-locally).
+
+Issuance and acceptance serialize on the recipient's account row. Acceptance locks the invitation by digest, organization, and signed-in account with the matching email, then checks expiry. The same transaction creates the membership and deletes all outstanding invitations for the account in that organization. A failed insert rolls back the deletion. Concurrent requests can create only one membership, and earlier invitations cannot restore access after membership removal.
+
+Invitation cleanup runs at startup and every minute. Each run deletes up to 1,000 expired invitations using the expiry index. Acceptance rejects expired invitations before cleanup runs.
+
 ## PostgreSQL tables
 
 | Table | Main fields and constraints |
@@ -36,12 +49,13 @@ Every project request checks the current membership and role in PostgreSQL. Miss
 | `auth_tokens` | SHA-256 digest primary key, `user_id` foreign key, `expires_at` timestamp. An index on expiry and digest supports bounded cleanup. |
 | `organizations` | UUID primary key, `name`, `owner_user_id`. A deferred foreign key requires the owner's membership at commit. |
 | `memberships` | Organization and user foreign keys form the primary key. Roles are `owner`, `admin`, and `member`. A partial unique index limits each organization to one owner. A trigger restricts membership changes to the owner and prevents removal or demotion of the sole owner. |
+| `organization_invitations` | SHA-256 digest primary key, organization, invitee account and email, issuing owner, `admin` or `member` role, and expiration timestamp. Indexes support recipient-scoped invalidation and bounded cleanup. |
 | `projects` | UUID primary key, `organization_id` foreign key, `name`, and `description`. An index supports organization-scoped lists. |
 
 ## Verification
 
-- `npm test` checks HTTP registration, valid and invalid login, auth queue saturation and recovery, expired token rejection, access after membership removal, and tenant request handling with a database test double.
-- `npm run test:postgres` checks concurrent registration, salted password storage, token digest storage, one-time password setup for existing owners, bounded session cleanup, token expiry before cleanup, organization rollback, ownership safeguards, and tenant isolation using real sign-ins.
+- `npm test` checks HTTP authentication, organization and project routes, and invitation permissions, expiry, reuse, concurrent acceptance responses, and tenant scope with a database test double.
+- `npm run test:postgres` checks authentication and session persistence, ownership safeguards, and tenant isolation using real sign-ins. Invitation cases cover owner and recipient checks, digest-only storage, expiry before bounded cleanup, role enforcement, sibling invalidation after membership removal, rollback on a failed membership insert, and concurrent acceptance.
 - `npm run typecheck` checks the API and tests with TypeScript.
 
 See [README.md](README.md) for local setup, schema migration, and test database configuration.

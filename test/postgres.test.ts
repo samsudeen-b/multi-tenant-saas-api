@@ -4,9 +4,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { deleteExpiredTokens, expiredTokenBatchSize } from '../src/session-cleanup.ts';
+import { deleteExpiredInvitations, deleteExpiredTokens, expiredTokenBatchSize } from '../src/session-cleanup.ts';
 import { createOrganization } from '../src/store.ts';
 import { startApi } from './client.ts';
 
@@ -15,7 +16,11 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
   assert.ok(connectionString, 'Set TEST_DATABASE_URL to a PostgreSQL test database');
   const schema = `test_${randomUUID().replaceAll('-', '')}`;
   const admin = new pg.Pool({ connectionString });
-  const database = new pg.Pool({ connectionString, options: `-c search_path=${schema}` });
+  const workerUrl = new URL(connectionString);
+  workerUrl.searchParams.set('application_name', schema);
+  const options = [workerUrl.searchParams.get('options'), `-c search_path=${schema}`].filter(Boolean).join(' ');
+  workerUrl.searchParams.set('options', options);
+  const database = new pg.Pool({ connectionString: workerUrl.href });
   t.after(async () => {
     try {
       await database.end();
@@ -159,6 +164,13 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
   const orgA = createdA.body.id;
   const orgB = createdB.body.id;
   const projects = (id: string) => `${orgs}/${id}/projects`;
+  const invitations = (id: string) => `${orgs}/${id}/invitations`;
+  const invite = (ownerToken: string, orgId: string, email: string, role: string) =>
+    api.request<{ token: string; expires_at: string }>(ownerToken, invitations(orgId), 'POST', { email, role });
+  const accept = (inviteeToken: string, orgId: string, token: string) =>
+    api.request(inviteeToken, `${invitations(orgId)}/accept`, 'POST', { token });
+  const hashInvitation = (token: string) => createHash('sha256').update(token).digest('hex');
+  const unavailable = { status: 404, body: { error: 'Invitation not found' } };
 
   async function asUser(actor: string, sql: string, values: string[]) {
     const connection = await database.connect();
@@ -233,6 +245,151 @@ test('PostgreSQL authentication, schema safeguards, and tenant isolation through
     assert.equal((await api.request(sharedToken, `${projects(orgB)}/${b.body.id}`)).status, 404);
     assert.equal((await api.request(sharedToken, projects(orgB), 'POST', { name: 'After removal' })).status, 404);
     assert.deepEqual(await api.request(sharedToken, projects(orgA)), { status: 200, body: [a.body] });
+  });
+
+  await t.test('only owners invite registered users and only the addressed account can accept in the issuing tenant', async () => {
+    const email = 'invited-admin@example.test';
+    const invitee = await registerAndLogin(email);
+    assert.equal((await invite(tokenB, orgA, email, 'admin')).status, 404);
+    assert.equal((await invite(sharedToken, orgA, email, 'admin')).status, 403);
+    assert.equal((await invite(tokenA, orgA, 'unregistered@example.test', 'admin')).status, 404);
+    assert.equal((await invite(tokenA, orgA, 'a@example.test', 'admin')).status, 409);
+    assert.equal((await invite(tokenA, orgA, email, 'owner')).status, 400);
+
+    const result = await invite(tokenA, orgA, ' Invited-Admin@Example.test ', 'admin');
+    assert.equal(result.status, 201);
+    const { token, expires_at } = result.body;
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+    const hash = hashInvitation(token);
+    const { rows: [stored] } = await database.query(`
+      SELECT token_hash, organization_id, invitee_user_id, email, role, invited_by, expires_at,
+             expires_at BETWEEN clock_timestamp() + interval '23 hours' AND clock_timestamp() + interval '24 hours' AS valid_expiry
+      FROM organization_invitations`);
+    assert.deepEqual(stored, {
+      token_hash: hash, organization_id: orgA, invitee_user_id: invitee.id, email, role: 'admin',
+      invited_by: ownerA, expires_at: new Date(expires_at), valid_expiry: true,
+    });
+
+    assert.equal((await api.request(invitee.token, projects(orgA))).status, 404);
+    assert.equal((await api.request(invitee.token, projects(orgA), 'POST', { name: 'Before accepting' })).status, 404);
+    assert.deepEqual(await accept(tokenB, orgA, token), unavailable);
+    assert.deepEqual(await accept(invitee.token, orgB, token), unavailable);
+    await database.query('UPDATE users SET email = $1 WHERE id = $2', ['renamed@example.test', invitee.id]);
+    assert.deepEqual(await accept(invitee.token, orgA, token), unavailable);
+    await database.query('UPDATE users SET email = $1 WHERE id = $2', [email, invitee.id]);
+    assert.deepEqual(await accept(invitee.token, orgA, token), {
+      status: 200, body: { organization_id: orgA, user_id: invitee.id, role: 'admin' },
+    });
+    assert.deepEqual(await accept(invitee.token, orgA, token), unavailable);
+    assert.equal((await api.request(invitee.token, projects(orgA), 'POST', { name: 'Accepted admin project' })).status, 201);
+    assert.equal((await api.request(invitee.token, projects(orgB))).status, 404);
+    assert.equal((await invite(invitee.token, orgA, 'b@example.test', 'member')).status, 403);
+    assert.deepEqual((await database.query('SELECT token_hash FROM organization_invitations WHERE token_hash = $1', [hash])).rows, []);
+  });
+
+  await t.test('acceptance invalidates sibling invitations even if the owner later removes the membership', async () => {
+    const email = 'reinvited@example.test';
+    const invitee = await registerAndLogin(email);
+    const first = await invite(tokenA, orgA, email, 'member');
+    const sibling = await invite(tokenA, orgA, email, 'admin');
+    const otherTenant = await invite(tokenB, orgB, email, 'member');
+    assert.equal(first.status, 201);
+    assert.equal(sibling.status, 201);
+    assert.equal(otherTenant.status, 201);
+    assert.deepEqual(await accept(invitee.token, orgA, first.body.token), {
+      status: 200, body: { organization_id: orgA, user_id: invitee.id, role: 'member' },
+    });
+    await asUser(ownerA, removeMembership, [orgA, invitee.id]);
+    assert.deepEqual(await accept(invitee.token, orgA, sibling.body.token), unavailable);
+    assert.equal((await api.request(invitee.token, projects(orgA))).status, 404);
+    assert.equal((await accept(invitee.token, orgB, otherTenant.body.token)).status, 200);
+  });
+
+  await t.test('expiry blocks redemption before cleanup and cleanup removes bounded batches', async () => {
+    const email = 'expired-invitee@example.test';
+    const invitee = await registerAndLogin(email);
+    const expired = await invite(tokenB, orgB, email, 'member');
+    const active = await invite(tokenB, orgB, email, 'member');
+    assert.equal(expired.status, 201);
+    assert.equal(active.status, 201);
+    const expiredHash = hashInvitation(expired.body.token);
+    const activeHash = hashInvitation(active.body.token);
+    await database.query("UPDATE organization_invitations SET expires_at = clock_timestamp() - interval '2 days' WHERE token_hash = $1",
+      [expiredHash]);
+    assert.deepEqual(await accept(invitee.token, orgB, expired.body.token), unavailable);
+    assert.equal((await api.request(invitee.token, projects(orgB))).status, 404);
+    assert.deepEqual((await database.query('SELECT token_hash FROM organization_invitations WHERE token_hash = $1',
+      [expiredHash])).rows, [{ token_hash: expiredHash }]);
+
+    await database.query(`INSERT INTO organization_invitations
+      (token_hash, organization_id, invitee_user_id, email, role, invited_by, expires_at)
+      SELECT lpad(to_hex(i), 64, '0'), $1, $2, $3, 'member', $4, statement_timestamp() - i * interval '1 second'
+      FROM generate_series(1, $5::integer) AS i`,
+      [orgB, invitee.id, email, ownerB, expiredTokenBatchSize]);
+    assert.equal(await deleteExpiredInvitations(database), expiredTokenBatchSize);
+    assert.deepEqual((await database.query('SELECT token_hash FROM organization_invitations WHERE expires_at <= statement_timestamp()')).rows,
+      [{ token_hash: '1'.padStart(64, '0') }]);
+    assert.equal(await deleteExpiredInvitations(database), 1);
+    assert.equal(await deleteExpiredInvitations(database), 0);
+    assert.deepEqual((await database.query('SELECT token_hash FROM organization_invitations')).rows,
+      [{ token_hash: activeHash }]);
+    assert.equal((await accept(invitee.token, orgB, active.body.token)).status, 200);
+  });
+
+  await t.test('a failed membership insert rolls back the invitation claim', async () => {
+    const email = 'invited-member@example.test';
+    const invitee = await registerAndLogin(email);
+    const valid = await invite(tokenB, orgB, email, 'member');
+    assert.equal(valid.status, 201);
+    await database.query(`ALTER TABLE memberships ADD CONSTRAINT reject_test_invitee CHECK (user_id <> '${invitee.id}') NOT VALID`);
+    try {
+      assert.equal((await accept(invitee.token, orgB, valid.body.token)).status, 500);
+      assert.equal((await api.request(invitee.token, projects(orgB))).status, 404);
+    } finally {
+      await database.query('ALTER TABLE memberships DROP CONSTRAINT reject_test_invitee');
+    }
+    assert.equal((await accept(invitee.token, orgB, valid.body.token)).status, 200);
+    assert.equal((await api.request(invitee.token, projects(orgB))).status, 200);
+    assert.equal((await api.request(invitee.token, projects(orgB), 'POST', { name: 'Member project' })).status, 403);
+  });
+
+  await t.test('two simultaneous acceptances contend for the same recipient and commit one membership', async () => {
+    const email = 'racing-invitee@example.test';
+    const invitee = await registerAndLogin(email);
+    const created = await invite(tokenB, orgB, email, 'member');
+    assert.equal(created.status, 201);
+    const { token } = created.body;
+    const blocker = await database.connect();
+    let attempts: Promise<Awaited<ReturnType<typeof accept>>[]> | undefined;
+    let waiting = 0;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [invitee.id]);
+      attempts = Promise.all([accept(invitee.token, orgB, token), accept(invitee.token, orgB, token)]);
+      const deadline = Date.now() + 5_000;
+      while (waiting < 2 && Date.now() < deadline) {
+        const { rows: [activity] } = await admin.query(`SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE application_name = $1 AND wait_event_type = 'Lock'
+          AND query = 'SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE'`,
+          [schema]);
+        waiting = activity.waiting;
+        if (waiting < 2) await delay(20);
+      }
+    } finally {
+      try {
+        await blocker.query('ROLLBACK');
+      } finally {
+        blocker.release();
+      }
+    }
+
+    const results = await attempts;
+    assert.equal(waiting, 2);
+    assert.deepEqual(results?.sort((a, b) => a.status - b.status), [
+      { status: 200, body: { organization_id: orgB, user_id: invitee.id, role: 'member' } }, unavailable,
+    ]);
+    assert.deepEqual((await database.query('SELECT organization_id, role FROM memberships WHERE user_id = $1',
+      [invitee.id])).rows, [{ organization_id: orgB, role: 'member' }]);
   });
 
   await t.test('a failed owner membership insert leaves neither row behind', async () => {

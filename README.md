@@ -1,6 +1,6 @@
 # Multi-Tenant SaaS API
 
-Register with an email and password, then sign in to create organizations and access their projects. A user can belong to multiple organizations and have a different role in each.
+Register with an email and password, then sign in to create organizations and access their projects. Owners can invite registered users to join as admins or members. A user can belong to multiple organizations and have a different role in each.
 
 ## Local setup
 
@@ -18,7 +18,7 @@ Use Node.js 24 or newer, npm, and PostgreSQL 13 or newer with the `psql` client.
    psql -X -v ON_ERROR_STOP=1 -f db/schema.sql
    ```
 
-   To upgrade a Milestone 1 database, follow the upgrade steps below instead.
+   For an existing database, follow the upgrade steps below.
 
 3. Set `DATABASE_URL` in the server process environment and start the API.
 
@@ -48,15 +48,25 @@ Use Node.js 24 or newer, npm, and PostgreSQL 13 or newer with the `psql` client.
 
 4. Start the Milestone 2A API on a separate port and verify that upgraded owners can sign in with their existing email and access their existing organizations' project routes. Switch clients to the new API and retire the Milestone 1 API and tokens after verification. The new API accepts tokens issued by its login endpoint.
 
+## Upgrade from Milestone 2A
+
+Apply the invitation migration once before starting the Milestone 2B API. For a Milestone 1 database, complete the Milestone 2A upgrade first. A fresh database already gets the invitation table from `db/schema.sql`.
+
+```powershell
+psql -X -v ON_ERROR_STOP=1 -f db/migrations/002b_organization_invitations.sql
+```
+
 ## API endpoints
 
-Send `Content-Type: application/json` for POST requests. Standard email addresses are trimmed and lowercased. For a legacy address outside the registration format, sign in using the email exactly as stored. Registration accepts passwords of 15 to 128 characters and preserves whitespace in passwords. Sign-in returns a bearer token and its UTC expiration time. Send the token in `Authorization: Bearer <token>` when accessing protected routes.
+Send `Content-Type: application/json` for POST requests. Standard email addresses are trimmed and lowercased. For a legacy address outside the registration format, use the email exactly as stored when signing in or creating an invitation. Registration accepts passwords of 15 to 128 characters and preserves whitespace in passwords. Sign-in returns a bearer token and its UTC expiration time. Send the token in `Authorization: Bearer <token>` when accessing protected routes.
 
 | Method and path | Access | Request body | Success response |
 | --- | --- | --- | --- |
 | `POST /auth/register` | Public | `{"email":"user@example.test","password":"a long example passphrase"}` | `201` with `id` and `email` |
 | `POST /auth/login` | Public | `{"email":"user@example.test","password":"a long example passphrase"}` | `200` with `token` and `expires_at` |
 | `POST /organizations` | Any authenticated user. The creator becomes the owner. | `{"name":"Example organization"}` | `201` with `id` and `name` |
+| `POST /organizations/:orgId/invitations` | Current owner of the organization | `{"email":"invitee@example.test","role":"member"}` | `201` with `token` and `expires_at` |
+| `POST /organizations/:orgId/invitations/accept` | Signed-in account named by the invitation | `{"token":"<invitation token>"}` | `200` with `organization_id`, `user_id`, and `role` |
 | `POST /organizations/:orgId/projects` | Owner or admin of the organization | `{"name":"Example project","description":"Optional text"}` | `201` with the project |
 | `GET /organizations/:orgId/projects` | Any member of the organization | — | `200` with an array of projects |
 | `GET /organizations/:orgId/projects/:projectId` | Any member of the organization | — | `200` with the project |
@@ -67,13 +77,21 @@ Registration returns `409` for a duplicate email. Login returns `401` with the s
 
 Registration and login share a per-server limit of two active requests and eight waiting requests after body validation. Excess requests receive `503 Service Unavailable` with `Retry-After: 1`. Unknown accounts still go through password derivation.
 
+## Try invitations locally
+
+1. Register and sign in as two separate users on the loopback API. As the owner, create an organization and use your login token to send `POST /organizations/:orgId/invitations` with the invitee's registered email and either `admin` or `member`.
+2. The API returns the invitation token once in the JSON response with `Cache-Control: no-store`. It expires after 24 hours. Share the organization ID and invitation token directly with the intended person over a trusted private channel. For a two-account test on one machine, keep the token in memory in your local client. Keep it out of URLs, shell history, request logs, screenshots, and shared files. This demo sends no email.
+3. As the invitee, use your own login token in the `Authorization` header. Send the invitation token in the JSON body of `POST /organizations/:orgId/invitations/accept`. After a successful response, your existing login token can access that organization's projects according to the granted role.
+
+Creation returns `404` for an unregistered address and `409` for an existing member. Acceptance returns the same `404` for an unknown, expired, used, or mismatched invitation, and `409` if the invitee already has a membership. The invitation grants access only when acceptance commits. PostgreSQL stores the invitation token's SHA-256 digest. A successful acceptance removes every outstanding invitation for that account in the issuing organization in the same transaction as the membership insert. If the owner later removes the membership, rejoining requires a new invitation.
+
 ## Authentication and tenant isolation
 
 - Passwords are stored as scrypt hashes with a fresh random salt for each registration.
 - Each sign-in generates a random 32-byte bearer token that expires after 24 hours. PostgreSQL stores its SHA-256 digest, user ID, and expiration time. Each protected request checks that digest and expiration in PostgreSQL.
-- The server cleans up expired token rows at startup and every minute. Each run deletes up to 1,000 expired rows using the expiry index. A token becomes unusable at its expiration time independently of cleanup.
+- The server cleans up expired sessions and invitations at startup and every minute. Each run deletes up to 1,000 expired rows from each table using its expiry index. Both kinds of token become unusable at expiration, even before cleanup runs.
 - Project requests check the caller's current membership and role in the organization named in the URL. Once membership removal commits, the same token receives `404` for that organization's project routes. Project lists filter by organization ID. Individual reads also filter by project ID.
-- Organization creation writes the organization and its owner membership in one transaction. A PostgreSQL trigger restricts membership changes to organization owners and prevents removal or demotion of the sole owner. Membership changes are exercised directly in the database integration tests.
+- Organization creation writes the organization and its owner membership in one transaction. A PostgreSQL trigger restricts membership changes to organization owners and prevents removal or demotion of the sole owner. Invitation acceptance applies the issuing owner's grant through the same trigger after checking the signed-in account and its current email.
 
 ## Tests
 

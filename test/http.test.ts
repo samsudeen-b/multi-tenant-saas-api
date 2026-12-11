@@ -198,3 +198,103 @@ test('public auth shares two active slots and eight waiting slots', { timeout: 3
   assert.equal(lookups, 10);
   assert.equal((await login()).status, 401);
 });
+
+test('invitation routes enforce authentication, owner permissions, recipient, expiry, and tenant scope', async (t) => {
+  const orgId = randomUUID();
+  const otherOrgId = randomUUID();
+  const owner = { id: randomUUID(), token: newToken() };
+  const admin = { id: randomUUID(), token: newToken() };
+  const invitee = { id: randomUUID(), token: newToken() };
+  const email = 'invitee@example.test';
+  const expiresAt = new Date('2030-01-01T00:00:00Z');
+  let invitationHash: string | undefined;
+  let expired = false;
+  let accepted = false;
+  const connection: Connection = {
+    async query<Row extends Record<string, unknown>>(sql: string, values: string[] = []) {
+      let rows: Record<string, unknown>[] = [];
+      if (sql.startsWith('SELECT user_id FROM auth_tokens')) {
+        const caller = [owner, admin, invitee].find(({ token }) => digest(token) === values[0]);
+        if (caller) rows = [{ user_id: caller.id }];
+      } else if (sql.startsWith('SELECT role')) {
+        const [tenant, user] = values;
+        if (tenant === orgId && user === owner.id) rows = [{ role: 'owner' }];
+        if (tenant === orgId && user === admin.id) rows = [{ role: 'admin' }];
+        if (tenant === orgId && user === invitee.id && accepted) rows = [{ role: 'member' }];
+      } else if (sql.startsWith('SELECT id FROM users WHERE email')) {
+        assert.deepEqual(values, [email]);
+        rows = [{ id: invitee.id }];
+      } else if (sql.startsWith('SELECT id FROM users WHERE id')) {
+        assert.match(sql, /FOR NO KEY UPDATE/);
+        rows = [{ id: values[0] }];
+      } else if (sql.startsWith('INSERT INTO organization_invitations')) {
+        assert.deepEqual(values.slice(1), [orgId, invitee.id, email, 'member', owner.id]);
+        invitationHash = values[0];
+        rows = [{ expires_at: expiresAt }];
+      } else if (sql.startsWith('SELECT invitation.invited_by')) {
+        assert.match(sql, /invitee.email = invitation.email/);
+        assert.match(sql, /FOR UPDATE OF invitation/);
+        if (invitationHash && values[0] === invitationHash && values[1] === orgId && values[2] === invitee.id) {
+          rows = [{ invited_by: owner.id, role: 'member' }];
+        }
+      } else if (sql.startsWith('DELETE FROM organization_invitations WHERE token_hash')) {
+        assert.match(sql, /expires_at > clock_timestamp\(\)/);
+        if (!expired && values[0] === invitationHash) {
+          rows = [{ token_hash: invitationHash }];
+          invitationHash = undefined;
+        }
+      } else if (sql.startsWith('DELETE FROM organization_invitations WHERE organization_id')) {
+        assert.deepEqual(values, [orgId, invitee.id]);
+      } else if (sql.startsWith("SELECT set_config('app.user_id'")) {
+        assert.deepEqual(values, [owner.id]);
+      } else if (sql.startsWith('INSERT INTO memberships')) {
+        assert.deepEqual(values, [orgId, invitee.id, 'member']);
+        accepted = true;
+        rows = [{ organization_id: orgId, user_id: invitee.id, role: 'member' }];
+      } else {
+        assert.match(sql, /^(BEGIN|COMMIT|ROLLBACK|SELECT 1 FROM memberships|SELECT id, organization_id)/);
+      }
+      return { rows: rows as Row[] };
+    },
+    release() {},
+  };
+  const api = await startApi({ async connect() { return connection; } });
+  t.after(api.close);
+
+  const invitations = (id: string) => `/organizations/${id}/invitations`;
+  const projects = (id: string) => `/organizations/${id}/projects`;
+  const create = (caller: string | undefined, id = orgId, role = 'member') =>
+    api.request<{ token: string; expires_at: string }>(caller, invitations(id), 'POST', { email: ' Invitee@example.test ', role });
+  assert.equal((await create(undefined)).status, 401);
+  assert.equal((await create(admin.token)).status, 403);
+  assert.equal((await create(owner.token, otherOrgId)).status, 404);
+  assert.equal((await create(owner.token, orgId, 'owner')).status, 400);
+
+  const created = await create(owner.token);
+  assert.equal(created.status, 201);
+  const { token, expires_at } = created.body;
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(invitationHash, digest(token));
+  assert.equal(expires_at, expiresAt.toISOString());
+
+  const accept = (caller: string | undefined, id = orgId) =>
+    api.request(caller, `${invitations(id)}/accept`, 'POST', { token });
+  const unavailable = { status: 404, body: { error: 'Invitation not found' } };
+  assert.equal((await accept(undefined)).status, 401);
+  assert.deepEqual(await accept(admin.token), unavailable);
+  assert.deepEqual(await accept(invitee.token, otherOrgId), unavailable);
+  assert.equal((await api.request(invitee.token, `${invitations(orgId)}/accept`, 'POST', { token, role: 'admin' })).status, 400);
+  assert.equal((await api.request(invitee.token, projects(orgId))).status, 404);
+
+  expired = true;
+  assert.deepEqual(await accept(invitee.token), unavailable);
+  assert.equal((await api.request(invitee.token, projects(orgId))).status, 404);
+  expired = false;
+  const results = await Promise.all([accept(invitee.token), accept(invitee.token)]);
+  assert.deepEqual(results.sort((a, b) => a.status - b.status), [
+    { status: 200, body: { organization_id: orgId, user_id: invitee.id, role: 'member' } }, unavailable,
+  ]);
+  assert.deepEqual(await accept(invitee.token), unavailable);
+  assert.equal((await api.request(invitee.token, projects(orgId))).status, 200);
+  assert.equal((await api.request(invitee.token, projects(otherOrgId))).status, 404);
+});

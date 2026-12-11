@@ -1,6 +1,7 @@
-import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { HttpError, query } from './store.ts';
 import type { Database } from './store.ts';
+import { randomToken, tokenHash } from './tokens.ts';
 
 const passwordHashFormat = /^scrypt-v1\$([0-9a-f]{32})\$([0-9a-f]{64})$/;
 const dummySalt = randomBytes(16);
@@ -13,10 +14,6 @@ function passwordKey(password: string, salt: Buffer) {
       else resolve(key);
     });
   });
-}
-
-function tokenHash(token: string) {
-  return createHash('sha256').update(token).digest('hex');
 }
 
 export function readPassword(password: unknown, minimum = 15): string {
@@ -53,7 +50,7 @@ export async function login(database: Database, email: string, password: string)
   const matches = timingSafeEqual(key, encoded ? Buffer.from(encoded[2], 'hex') : dummyKey);
   if (!encoded || !matches) throw new HttpError(401, 'Invalid email or password');
 
-  const token = randomBytes(32).toString('base64url');
+  const token = randomToken();
   const { rows: [session] } = await query<{ expires_at: Date }>(database,
     `INSERT INTO auth_tokens (token_hash, user_id, expires_at)
      VALUES ($1, $2, statement_timestamp() + interval '24 hours') RETURNING expires_at`,

@@ -1,10 +1,12 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticate, login, readPassword, register } from './auth.ts';
-import { accessProjects, createOrganization, HttpError, isUuid } from './store.ts';
+import { acceptInvitation, accessProjects, createInvitation, createOrganization, HttpError, isUuid } from './store.ts';
 import type { Database } from './store.ts';
+import { tokenFormat } from './tokens.ts';
 
 const projectPath = /^\/organizations\/([^/]+)\/projects(?:\/([^/]+))?$/;
+const invitationPath = /^\/organizations\/([^/]+)\/invitations(\/accept)?$/;
 const emailLocalPart = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
 const emailDomainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -45,8 +47,7 @@ function readName(value: unknown) {
   return value.trim();
 }
 
-async function readCredentials(request: IncomingMessage, registration: boolean) {
-  const { email, password } = await readBody(request, ['email', 'password']);
+function readEmail(email: unknown, requireRegistrationFormat: boolean) {
   if (typeof email !== 'string' || !email || !email.isWellFormed() || email.includes('\0')) {
     throw new HttpError(400, 'Expected a valid email address');
   }
@@ -55,10 +56,15 @@ async function readCredentials(request: IncomingMessage, registration: boolean) 
   const domainLabels = domain?.split('.') ?? [];
   const validAddress = address.length <= 254 && local.length <= 64 && emailLocalPart.test(local) &&
     extra === undefined && domainLabels.length >= 2 && domainLabels.every((label) => emailDomainLabel.test(label));
-  if (registration && !validAddress) throw new HttpError(400, 'Expected a valid email address');
+  if (requireRegistrationFormat && !validAddress) throw new HttpError(400, 'Expected a valid email address');
 
   // Milestone 1 allowed existing accounts with addresses outside the registration rules.
-  return { email: validAddress ? address : email, password: readPassword(password, registration ? 15 : 1) };
+  return validAddress ? address : email;
+}
+
+async function readCredentials(request: IncomingMessage, registration: boolean) {
+  const { email, password } = await readBody(request, ['email', 'password']);
+  return { email: readEmail(email, registration), password: readPassword(password, registration ? 15 : 1) };
 }
 
 function limitAuthRequests() {
@@ -103,8 +109,9 @@ export function createApi(database: Database) {
       }
 
       const organizationCreation = method === 'POST' && path === '/organizations';
+      const invitationRoute = method === 'POST' && invitationPath.exec(path);
       const projectRoute = projectPath.exec(path);
-      if (!organizationCreation && (!projectRoute ||
+      if (!organizationCreation && !invitationRoute && (!projectRoute ||
           (method !== 'GET' && (method !== 'POST' || projectRoute[2])))) {
         throw new HttpError(404, 'Route not found');
       }
@@ -116,6 +123,24 @@ export function createApi(database: Database) {
       if (organizationCreation) {
         const { name } = await readBody(request, ['name']);
         send(response, 201, await createOrganization(database, userId, readName(name)));
+        return;
+      }
+
+      if (invitationRoute) {
+        response.setHeader('cache-control', 'no-store');
+        const [, orgId, acceptance] = invitationRoute;
+        if (!isUuid(orgId)) throw new HttpError(404, 'Organization not found');
+        if (acceptance) {
+          const { token: invitationToken } = await readBody(request, ['token']);
+          if (typeof invitationToken !== 'string' || invitationToken.length !== 43 || !tokenFormat.test(invitationToken)) {
+            throw new HttpError(400, 'Expected a valid invitation token');
+          }
+          send(response, 200, await acceptInvitation(database, userId, orgId, invitationToken));
+        } else {
+          const { email, role } = await readBody(request, ['email', 'role']);
+          if (role !== 'admin' && role !== 'member') throw new HttpError(400, 'Role must be admin or member');
+          send(response, 201, await createInvitation(database, userId, orgId, readEmail(email, false), role));
+        }
         return;
       }
 

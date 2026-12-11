@@ -1,3 +1,5 @@
+import { randomToken, tokenHash } from './tokens.ts';
+
 export interface Connection {
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
@@ -71,6 +73,87 @@ export function createOrganization(database: Database, userId: string, name: str
   });
 }
 
+async function requireMembership(connection: Connection, userId: string, orgId: string) {
+  const { rows: [membership] } = await connection.query<{ role: string }>(
+    'SELECT role FROM memberships WHERE organization_id = $1 AND user_id = $2 FOR SHARE',
+    [orgId, userId],
+  );
+  if (!membership) throw new HttpError(404, 'Organization not found');
+  return membership;
+}
+
+type InvitationRole = 'admin' | 'member';
+
+export function createInvitation(database: Database, userId: string, orgId: string, email: string, role: InvitationRole) {
+  return transaction(database, async (connection) => {
+    const membership = await requireMembership(connection, userId, orgId);
+    if (membership.role !== 'owner') throw new HttpError(403, 'Invitation creation requires an owner');
+
+    const { rows: [invitee] } = await connection.query<{ id: string }>(
+      "SELECT id FROM users WHERE email = $1 AND password_hash <> 'bearer-only' FOR NO KEY UPDATE",
+      [email],
+    );
+    if (!invitee) throw new HttpError(404, 'Registered user not found');
+
+    const { rows: [existing] } = await connection.query(
+      'SELECT 1 FROM memberships WHERE organization_id = $1 AND user_id = $2', [orgId, invitee.id],
+    );
+    if (existing) throw new HttpError(409, 'User is already a member');
+
+    const token = randomToken();
+    const { rows: [invitation] } = await connection.query<{ expires_at: Date }>(
+      `INSERT INTO organization_invitations (token_hash, organization_id, invitee_user_id, email, role, invited_by, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp() + interval '24 hours') RETURNING expires_at`,
+      [tokenHash(token), orgId, invitee.id, email, role, userId],
+    );
+    return { token, expires_at: invitation.expires_at };
+  });
+}
+
+export function acceptInvitation(database: Database, userId: string, orgId: string, token: string) {
+  return transaction(database, async (connection) => {
+    const hash = tokenHash(token);
+    const unavailable = new HttpError(404, 'Invitation not found');
+
+    // Issuance and redemption lock the recipient before touching any invitations.
+    const { rows: [invitee] } = await connection.query(
+      'SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId],
+    );
+    if (!invitee) throw unavailable;
+
+    const { rows: [invitation] } = await connection.query<{ invited_by: string; role: InvitationRole }>(
+      `SELECT invitation.invited_by, invitation.role
+       FROM organization_invitations AS invitation
+       JOIN users AS invitee ON invitee.id = invitation.invitee_user_id AND invitee.email = invitation.email
+       WHERE invitation.token_hash = $1 AND invitation.organization_id = $2 AND invitee.id = $3
+       FOR UPDATE OF invitation`,
+      [hash, orgId, userId],
+    );
+    if (!invitation) throw unavailable;
+
+    // Check the clock after acquiring the row lock, including time spent waiting for it.
+    const { rows: [claimed] } = await connection.query(
+      'DELETE FROM organization_invitations WHERE token_hash = $1 AND expires_at > clock_timestamp() RETURNING token_hash',
+      [hash],
+    );
+    if (!claimed) throw unavailable;
+
+    // Redeem the stored owner's grant through the existing membership trigger.
+    await connection.query("SELECT set_config('app.user_id', $1, true)", [invitation.invited_by]);
+    const { rows: [membership] } = await connection.query(
+      `INSERT INTO memberships (organization_id, user_id, role) VALUES ($1, $2, $3)
+       ON CONFLICT (organization_id, user_id) DO NOTHING RETURNING organization_id, user_id, role`,
+      [orgId, userId, invitation.role],
+    );
+    if (!membership) throw new HttpError(409, 'User is already a member');
+    await connection.query(
+      'DELETE FROM organization_invitations WHERE organization_id = $1 AND invitee_user_id = $2',
+      [orgId, userId],
+    );
+    return membership;
+  });
+}
+
 type ProjectAction =
   | { kind: 'list' }
   | { kind: 'read'; projectId: string }
@@ -78,11 +161,7 @@ type ProjectAction =
 
 export function accessProjects(database: Database, userId: string, orgId: string, action: ProjectAction) {
   return transaction(database, async (connection) => {
-    const { rows: [membership] } = await connection.query<{ role: string }>(
-      'SELECT role FROM memberships WHERE organization_id = $1 AND user_id = $2 FOR SHARE',
-      [orgId, userId],
-    );
-    if (!membership) throw new HttpError(404, 'Organization not found');
+    const membership = await requireMembership(connection, userId, orgId);
 
     switch (action.kind) {
       case 'list': {
