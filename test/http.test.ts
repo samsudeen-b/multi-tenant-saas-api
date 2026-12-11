@@ -207,6 +207,69 @@ test('public auth shares two active slots and eight waiting slots', { timeout: 3
   assert.equal((await login()).status, 401);
 });
 
+test('auth rate limiting uses the socket address by default and fails closed before database access', async (t) => {
+  const checked: string[][] = [];
+  let fail = false;
+  const api = await startApi({ async connect() { assert.fail('Unexpected database access'); } }, {
+    async authRateLimiter(operation, address) {
+      checked.push([operation, address]);
+      if (fail) throw new Error('Redis disconnected');
+      return 1250;
+    },
+  });
+  t.after(api.close);
+  const options = {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': '192.0.2.1',
+      forwarded: 'for=192.0.2.2', 'x-real-ip': '192.0.2.3' },
+    body: JSON.stringify({ email: 'user@example.test', password: 'An example passphrase' }),
+  };
+  for (const prefix of ['', '/v1']) {
+    for (const operation of ['register', 'login']) {
+      const response = await api.fetch(`${prefix}/auth/${operation}`, options);
+      assert.equal(response.status, 429);
+      assert.equal(response.headers.get('retry-after'), '2');
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await response.json(), { error: 'Too many authentication attempts. Please retry.' });
+      assert.deepEqual(checked.at(-1), [operation, '127.0.0.1']);
+    }
+  }
+
+  fail = true;
+  const invalid = await api.fetch('/auth/register', { ...options, body: '{}' });
+  assert.equal(invalid.status, 400);
+  assert.equal(checked.length, 4);
+  const response = await api.fetch('/v1/auth/login', options);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('retry-after'), '1');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), { error: 'Authentication rate limit is unavailable. Please retry.' });
+  const protectedResponse = await api.fetch('/v1/organizations', options);
+  assert.equal(protectedResponse.status, 401);
+  assert.equal(checked.length, 5);
+});
+
+test('auth rate limiting reads the rightmost forwarded address from a configured direct proxy', async (t) => {
+  const checked: string[] = [];
+  const api = await startApi({ async connect() { assert.fail('Unexpected database access'); } }, {
+    trustedProxyIps: ['::ffff:127.0.0.1'],
+    async authRateLimiter(_operation, address) {
+      checked.push(address);
+      return 1;
+    },
+  });
+  t.after(api.close);
+  for (const forwarded of ['192.0.2.1, 2001:0db8:0000::0001', '192.0.2.2, invalid', '::ffff:c000:0203']) {
+    const response = await api.fetch('/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': forwarded },
+      body: JSON.stringify({ email: 'user@example.test', password: 'example' }),
+    });
+    assert.equal(response.status, 429);
+    await response.json();
+  }
+  assert.deepEqual(checked, ['2001:db8::1', '127.0.0.1', '192.0.2.3']);
+});
+
 test('membership routes check current roles and scope every operation to the requested organization', async (t) => {
   const orgId = randomUUID();
   const otherOrgId = randomUUID();

@@ -4,7 +4,7 @@ Register with an email and password, then sign in to create organizations and ac
 
 ## Local setup
 
-Use Node.js 24 or newer, npm, and PostgreSQL 13 or newer with the `psql` client. Run the commands from the repository root. The examples use PowerShell.
+Use Node.js 24 or newer, npm, PostgreSQL 13 or newer with the `psql` client, and Redis 7.2 or newer. Run the commands from the repository root. The examples use PowerShell.
 
 1. Install dependencies.
 
@@ -20,13 +20,24 @@ Use Node.js 24 or newer, npm, and PostgreSQL 13 or newer with the `psql` client.
 
    For an existing database, follow the upgrade steps below.
 
-3. Set `DATABASE_URL` in the server process environment and start the API.
+3. Start Redis and set `DATABASE_URL` and `REDIS_URL` in the server process environment. Verify the [Redis deployment requirements](#redis-deployment-requirements) before starting the API.
 
    ```powershell
+   $env:REDIS_URL = 'redis://127.0.0.1:6379'
    npm.cmd start
    ```
 
    The server binds to `127.0.0.1` on port `3000` by default. Set `PORT` to use a different port.
+
+## Redis deployment requirements
+
+Point all API instances for the same deployment at the same Redis database. The Redis instance must use `maxmemory-policy noeviction`. Eviction can remove a live rate-limit counter before its window expires. The next request then starts a fresh window and can allow extra attempts. Do not use an eviction-enabled Redis instance for this limiter.
+
+Check the setting on the Redis instance configured by `REDIS_URL`. Add your deployment's connection options to `redis-cli` when it runs on a different host or port or requires authentication or TLS. The returned policy must be `noeviction`.
+
+```powershell
+redis-cli CONFIG GET maxmemory-policy
+```
 
 ## Upgrade from Milestone 1
 
@@ -88,7 +99,11 @@ Registration returns `409` for a duplicate email. Login returns `401` with the s
 
 Each listed or updated membership includes `organization_id`, `user_id`, and `role`. PATCH accepts `admin` or `member` and returns `400` for other roles. PATCH and DELETE return `404` if the target lacks a membership in the requested organization and `409` if the target is its owner. Ownership transfer is outside this milestone.
 
-Registration and login share a per-server limit of two active requests and eight waiting requests after body validation. Excess requests receive `503 Service Unavailable` with `Retry-After: 1`. Unknown accounts still go through password derivation.
+After body and credential validation, Redis allows each client IP 5 registration attempts and 10 login attempts in separate 60-second windows. Each window starts with its first valid attempt. The original and `/v1` routes share the same budget for each operation across all API instances using the same Redis database. Attempts that pass the Redis check count even if authentication fails or the local queue is full. Once a budget is exhausted, the API returns `429 Too Many Requests` with `Retry-After` set to the remaining seconds rounded up. Rejected attempts leave the expiry unchanged.
+
+The Redis check runs before the per-server queue of two active and eight waiting requests and before scrypt. If Redis is disconnected, returns an error, or takes more than one second to answer, registration and login return `503 Service Unavailable` with `Retry-After: 1` without hashing a password. A full local queue also returns `503` with `Retry-After: 1`. Other routes use PostgreSQL as before. Unknown accounts that pass the rate limit and queue still go through password derivation.
+
+The client IP comes from the TCP socket by default. To use `X-Forwarded-For`, set `TRUSTED_PROXY_IPS` to a comma-separated list of exact IP addresses for the proxies that connect directly to the API. Those proxies must append the IP of their immediate client as the rightmost value or replace the header with that IP. Allow only those proxies to connect from the configured addresses. The API uses the socket IP when the header is missing or its rightmost value is invalid.
 
 Error responses use a JSON object with an `error` string. For example, a protected request without a bearer token returns `401 Unauthorized` with `WWW-Authenticate: Bearer` and the body `{"error":"Authentication required"}`.
 
@@ -139,6 +154,7 @@ Creation returns `404` for an unregistered address and `409` for an existing mem
 | HTTP tests | `npm test` | Uses a test double for the database. Checks versioned requests, the original URLs, and the OpenAPI operation list against the HTTP router. |
 | Typecheck | `npm run typecheck` | Runs `tsc --noEmit`. |
 | PostgreSQL integration tests | `npm run test:postgres` | Set `TEST_DATABASE_URL` to a dedicated PostgreSQL test database. The database role needs permission to create schemas. The suite applies `db/schema.sql` in a temporary schema and drops the schema when it finishes. |
+| Redis integration tests | `npm run test:redis` | Set `TEST_REDIS_URL` to a dedicated Redis test database. The suite uses temporary client IPs and exercises concurrent requests across instances, shared URL budgets, expiry, and outage recovery. |
 
 In Windows PowerShell, use `npm.cmd` in place of `npm` if script execution policy blocks `npm.ps1`.
 

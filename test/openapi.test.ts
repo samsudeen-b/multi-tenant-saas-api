@@ -8,11 +8,12 @@ import { startApi } from './client.ts';
 
 type Reference = { $ref: string };
 type PathParameter = { name: string; in: string; required: boolean; schema: { format: string } };
+type ResponseDescription = { content?: Record<string, { schema: unknown }>; headers?: Record<string, Reference> };
 type Operation = {
   operationId: string;
   security?: Array<Record<string, string[]>>;
   requestBody?: { content: { 'application/json': { schema: Reference } } };
-  responses: Record<string, { content?: Record<string, { schema: unknown }> } | Reference>;
+  responses: Record<string, ResponseDescription | Reference>;
 };
 type StringSchema = { type: 'string'; minLength?: number; maxLength?: number; pattern?: string };
 
@@ -77,6 +78,16 @@ test('OpenAPI documents every implemented operation and its authentication bound
 
     const isPublic = template.startsWith('/auth/');
     assert.deepEqual(operation.security ?? spec.security, isPublic ? [] : spec.security);
+    if (isPublic) {
+      const limited = operation.responses['429'];
+      assert.ok(limited && '$ref' in limited);
+      const { content, headers } = resolve<ResponseDescription>(limited);
+      assert.deepEqual(content?.['application/json'].schema, { $ref: '#/components/schemas/Error' });
+      assert.deepEqual(headers?.['Retry-After'], { $ref: '#/components/headers/AuthRateRetryAfter' });
+      const unavailable = operation.responses['503'];
+      assert.ok(unavailable && !('$ref' in unavailable));
+      assert.deepEqual(unavailable.headers?.['Retry-After'], { $ref: '#/components/headers/RetryAfter' });
+    }
     const requestPath = template.replace(/\{\w+\}/g, () => randomUUID());
     const result = await api.request(undefined, `/v1${requestPath}`, method, isPublic ? {} : undefined);
     assert.equal(result.status, isPublic ? 400 : 401, `${method} ${path}`);

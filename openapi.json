@@ -19,7 +19,7 @@
         "operationId": "register",
         "tags": ["Authentication"],
         "summary": "Register an account",
-        "description": "Public. The server trims and lowercases the email. Password whitespace is preserved. Registration and sign-in share two active slots and eight waiting slots per server.",
+        "description": "Public. The server trims and lowercases the email. Password whitespace is preserved. After validation, each client IP gets 5 registration attempts per 60-second window across both URL forms. Registration and sign-in share two active slots and eight waiting slots per server.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -54,13 +54,14 @@
             "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
           },
+          "429": {"$ref": "#/components/responses/AuthRateLimited"},
           "500": {
             "description": "An unexpected server error occurred.",
             "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
           },
           "503": {
-            "description": "The shared registration and sign-in queue is full.",
+            "description": "The authentication rate limit cannot be checked or the shared registration and sign-in queue is full.",
             "headers": {
               "Cache-Control": {"$ref": "#/components/headers/NoStore"},
               "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
@@ -75,7 +76,7 @@
         "operationId": "login",
         "tags": ["Authentication"],
         "summary": "Sign in",
-        "description": "Public. Sign-in returns a bearer token that expires after 24 hours. The server trims and lowercases standard email addresses. Supply a legacy email exactly as stored.",
+        "description": "Public. Sign-in returns a bearer token that expires after 24 hours. The server trims and lowercases standard email addresses. Supply a legacy email exactly as stored. After validation, each client IP gets 10 sign-in attempts per 60-second window across both URL forms. Registration and sign-in share two active slots and eight waiting slots per server.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -113,13 +114,14 @@
             "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
           },
+          "429": {"$ref": "#/components/responses/AuthRateLimited"},
           "500": {
             "description": "An unexpected server error occurred.",
             "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
           },
           "503": {
-            "description": "The shared registration and sign-in queue is full.",
+            "description": "The authentication rate limit cannot be checked or the shared registration and sign-in queue is full.",
             "headers": {
               "Cache-Control": {"$ref": "#/components/headers/NoStore"},
               "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
@@ -471,7 +473,11 @@
       "NoStore": {"schema": {"type": "string", "const": "no-store"}},
       "BearerChallenge": {"schema": {"type": "string", "const": "Bearer"}},
       "CloseConnection": {"schema": {"type": "string", "const": "close"}},
-      "RetryAfter": {"schema": {"type": "string", "const": "1"}}
+      "RetryAfter": {"schema": {"type": "string", "const": "1"}},
+      "AuthRateRetryAfter": {
+        "description": "Seconds remaining in the rate limit window, rounded up.",
+        "schema": {"type": "integer", "minimum": 1, "maximum": 60}
+      }
     },
     "schemas": {
       "Error": {
@@ -620,6 +626,14 @@
       }
     },
     "responses": {
+      "AuthRateLimited": {
+        "description": "The client IP has used its attempt budget for this authentication operation.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "Retry-After": {"$ref": "#/components/headers/AuthRateRetryAfter"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
       "BadRequest": {
         "description": "Invalid JSON, unexpected fields, or field validation failed.",
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}

@@ -11,7 +11,11 @@ Milestone 2C adds organization membership management to the invitations delivere
 
 PostgreSQL stores each token's SHA-256 digest, user ID, and expiration time. Tokens expire 24 hours after sign-in. Protected requests check the token against PostgreSQL and return `401` when it is missing, invalid, or expired.
 
-Registration and login share two active request slots and eight waiting slots per server. After validation, excess requests receive `503` and `Retry-After: 1`. Login still runs a dummy password derivation for unknown accounts.
+After validation and before password derivation, an atomic Redis Lua script enforces separate per-IP budgets of 5 registrations and 10 logins per 60 seconds. Each operation shares its budget across the original and `/v1` routes and across API instances using the same Redis database. The first valid attempt starts the window. `429` includes `Retry-After` with the remaining seconds rounded up. The TCP peer determines the client IP by default. An explicitly configured direct proxy can supply its immediate client's IP as the rightmost `X-Forwarded-For` value.
+
+Redis errors and timeouts fail closed for registration and login with `503` and `Retry-After: 1`. After the Redis check, registration and login still share two active request slots and eight waiting slots per server. A full queue also returns `503` and `Retry-After: 1`. Login still runs a dummy password derivation for unknown accounts.
+
+The Redis instance must use `maxmemory-policy noeviction`. Eviction can remove a live counter early and allow extra attempts by starting a fresh window. Do not use an eviction-enabled Redis instance for this limiter. Run `redis-cli CONFIG GET maxmemory-policy` against the deployment's Redis instance and verify that it returns `noeviction`. See the [Redis deployment requirements](README.md#redis-deployment-requirements).
 
 Session cleanup runs at startup and every minute. Each run deletes up to 1,000 expired rows using the expiry index. Requests reject expired tokens even while their rows still exist.
 
@@ -69,5 +73,6 @@ Role changes and removals apply on subsequent requests as soon as the transactio
 - `npm test` checks HTTP authentication, organization and project routes, invitation behavior, and membership authorization, last-owner protection, and tenant isolation with a database test double.
 - `npm run test:postgres` checks authentication and session persistence, ownership safeguards, and tenant isolation using real sign-ins. Membership cases exercise owner-only listing and mutation, last-owner protection, and same-token access after promotion, demotion, and removal in one organization. Invitation cases cover owner and recipient checks, digest-only storage, expiry before bounded cleanup, role enforcement, sibling invalidation after membership removal, rollback on a failed membership insert, and concurrent acceptance.
 - `npm run typecheck` checks the API and tests with TypeScript.
+- `npm run test:redis` checks atomic admission under concurrency across API instances, shared budgets across route versions, expiry, and behavior after a Redis disconnect and reconnect.
 
 See [README.md](README.md) for local setup, schema migration, and test database configuration.

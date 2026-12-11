@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticate, login, readPassword, register } from './auth.ts';
+import { authClientAddress } from './auth-rate-limit.ts';
+import type { AuthRateLimiter } from './auth-rate-limit.ts';
 import { acceptInvitation, accessProjects, createInvitation, createOrganization, HttpError, isUuid, manageMemberships } from './store.ts';
 import type { Database } from './store.ts';
 import { tokenFormat } from './tokens.ts';
@@ -120,8 +122,12 @@ function limitAuthRequests() {
   };
 }
 
-export function createApi(database: Database) {
+export function createApi(database: Database, {
+  authRateLimiter,
+  trustedProxyIps = [],
+}: { authRateLimiter: AuthRateLimiter; trustedProxyIps?: readonly string[] }) {
   const runAuthRequest = limitAuthRequests();
+  const clientAddress = authClientAddress(trustedProxyIps);
   return createServer(async (request, response) => {
     try {
       const path = (request.url ?? '').split('?')[0];
@@ -130,6 +136,16 @@ export function createApi(database: Database) {
         const registration = operation === 'register';
         response.setHeader('cache-control', 'no-store');
         const { email, password } = await readCredentials(request, registration);
+        let retryAfterMs: number;
+        try {
+          retryAfterMs = await authRateLimiter(operation, clientAddress(request));
+        } catch {
+          throw new HttpError(503, 'Authentication rate limit is unavailable. Please retry.');
+        }
+        if (retryAfterMs > 0) {
+          response.setHeader('retry-after', String(Math.ceil(retryAfterMs / 1000)));
+          throw new HttpError(429, 'Too many authentication attempts. Please retry.');
+        }
         await runAuthRequest(async () => {
           if (response.destroyed) return;
           if (registration) send(response, 201, await register(database, email, password));
