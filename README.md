@@ -12,7 +12,7 @@ Use Node.js 24 or newer, npm, PostgreSQL 13 or newer with the `psql` client, and
    npm.cmd ci
    ```
 
-2. Configure `psql` to connect to your database using `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER`, with authentication supplied through your local PostgreSQL configuration or a password prompt. Apply the full schema to a fresh database.
+2. Configure `psql` to connect to your database using `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER`, with authentication supplied through your local PostgreSQL configuration or a password prompt. If the local database does not exist yet, create it with `createdb --maintenance-db=postgres $env:PGDATABASE` using a PostgreSQL login with database creation privileges. Apply the full schema to the fresh database.
 
    ```powershell
    psql -X -v ON_ERROR_STOP=1 -f db/schema.sql
@@ -23,11 +23,12 @@ Use Node.js 24 or newer, npm, PostgreSQL 13 or newer with the `psql` client, and
 3. Start Redis and set `DATABASE_URL` and `REDIS_URL` in the server process environment. Verify the [Redis deployment requirements](#redis-deployment-requirements) before starting the API.
 
    ```powershell
+   $env:DATABASE_URL = 'postgresql://local_user:local_password@127.0.0.1:5432/saas_demo'
    $env:REDIS_URL = 'redis://127.0.0.1:6379'
    npm.cmd start
    ```
 
-   The server binds to `127.0.0.1` on port `3000` by default. Set `PORT` to use a different port.
+   Replace the example database URL with the connection string for the database initialized in step 2. Percent-encode reserved characters in the username or password. The server binds to `127.0.0.1` on port `3000` by default. Set `PORT` to use a different port.
 
 ## Redis deployment requirements
 
@@ -154,40 +155,193 @@ Omit all five Stripe variables to run without Stripe. New organizations can use 
 
 ### Verify a credentialed sandbox flow
 
-Use the loopback API and the owner token and organization from [the local API walkthrough](#try-the-versioned-api-locally). Open the returned URL in a browser and use a Stripe test card. A successful payment should lead to `pro`, `active`, and a `project_limit` of `25` after Stripe reports the paid subscription. Try a decline with a separate test organization and confirm it stays on Free. Cancel the paid test subscription immediately from the sandbox dashboard and confirm it returns to Free. A renewal failure can be checked when Stripe attempts the next invoice with a declining test payment method. [Stripe test cards](https://docs.stripe.com/testing#cards)
+**Pending Stripe account access.** Hosted Checkout and signed webhook delivery from Stripe still need to be verified with a real sandbox account. **Staging HTTPS is not deployed.** Deployment instructions are in the [staging runbook](STAGING.md).
+
+In PowerShell 7.2 or later, sign in as the owner from [the local API walkthrough](#try-the-versioned-api-locally) after restarting the API with the sandbox settings and the same database. The walkthrough prints the owner email and organization UUID and gives the local password in the script. Open the returned URL in a browser and use a Stripe test card. A successful payment should lead to `pro`, `active`, and a `project_limit` of `25` after Stripe reports the paid subscription. Try a decline with a separate test organization and confirm it stays on Free. Cancel the paid test subscription immediately from the sandbox dashboard and confirm it returns to Free. A renewal failure can be checked when Stripe attempts the next invoice with a declining test payment method. [Stripe test cards](https://docs.stripe.com/testing#cards)
 
 ```powershell
-$billing = "$api/organizations/$($org.id)/billing"
+$api = 'http://127.0.0.1:3000/v1'
+$email = Read-Host 'Local organization owner email'
+$password = Read-Host 'Local organization owner password' -MaskInput
+$credentials = @{ email = $email; password = $password } | ConvertTo-Json
+$session = Invoke-RestMethod -Method Post -Uri "$api/auth/login" -ContentType 'application/json' -Body $credentials
+$headers = @{ Authorization = "Bearer $($session.token)" }
+$orgId = Read-Host 'Organization UUID'
+$billing = "$api/organizations/$orgId/billing"
 $checkout = Invoke-RestMethod -Method Post -Uri "$billing/checkout" -Headers $headers
 Start-Process $checkout.url
 Invoke-RestMethod -Uri $billing -Headers $headers
 ```
 
-The local HTTP and PostgreSQL tests use signed fixtures and a simulated Stripe API. Hosted Checkout, actual Stripe API responses, and Stripe CLI delivery require your sandbox credentials.
+The [simulated billing demo](#simulate-stripe-billing-and-webhook-delivery) runs locally with fixture signatures and a simulated Stripe API.
 
 ## Try the versioned API locally
 
-With the server running, register a new local test account, sign in, and create an organization and a project. Use an unused email for registration.
+Use a fresh local database for the demo and start the API as described in [Local setup](#local-setup). In the API terminal, clear the Stripe settings before running `npm.cmd start`.
 
 ```powershell
-$api = 'http://127.0.0.1:3000/v1'
-$credentials = @{
-  email = 'user@example.test'
-  password = 'a long example passphrase'
-} | ConvertTo-Json
-$account = Invoke-RestMethod -Method Post -Uri "$api/auth/register" -ContentType 'application/json' -Body $credentials
-$session = Invoke-RestMethod -Method Post -Uri "$api/auth/login" -ContentType 'application/json' -Body $credentials
-$headers = @{ Authorization = "Bearer $($session.token)" }
-
-$org = Invoke-RestMethod -Method Post -Uri "$api/organizations" -Headers $headers `
-  -ContentType 'application/json' -Body '{"name":"Example organization"}'
-$projects = "$api/organizations/$($org.id)/projects"
-$project = Invoke-RestMethod -Method Post -Uri $projects -Headers $headers `
-  -ContentType 'application/json' -Body '{"name":"Example project"}'
-
-Invoke-RestMethod -Uri $projects -Headers $headers
-Invoke-RestMethod -Uri "$projects/$($project.id)" -Headers $headers
+foreach ($name in 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRO_PRICE_ID',
+                  'STRIPE_CHECKOUT_SUCCESS_URL', 'STRIPE_CHECKOUT_CANCEL_URL') {
+  Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+}
+npm.cmd start
 ```
+
+From a second PowerShell terminal, run this block. It checks each HTTP status and the relevant response fields. Each run uses unique test emails and organization names. If a quick rerun hits the Redis rate limit, wait for the `Retry-After` interval. Bearer and invitation tokens stay in memory.
+
+```powershell
+@'
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+
+const api = 'http://127.0.0.1:3000/v1';
+const run = randomUUID();
+const password = 'A local demo passphrase only';
+
+async function request(label, expected, method, path, token, body) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${api}${path}`, { method, headers, body: JSON.stringify(body) });
+  const data = response.status === 204 ? undefined : await response.json();
+  assert.equal(response.status, expected, label);
+  console.log(`${label}: ${response.status}${data?.error ? ` ${data.error}` : ''}`);
+  return data;
+}
+
+async function account(label) {
+  const email = `${label}-${run}@example.test`;
+  const credentials = { email, password };
+  const user = await request(`${label} registration`, 201, 'POST', '/auth/register', undefined, credentials);
+  assert.equal(user.email, email);
+  const session = await request(`${label} login`, 200, 'POST', '/auth/login', undefined, credentials);
+  assert.match(session.token, /^[A-Za-z0-9_-]{43}$/);
+  assert.ok(Date.parse(session.expires_at) > Date.now());
+  return { ...user, token: session.token };
+}
+
+const owner = await account('owner');
+const guest = await account('guest');
+const ownerOrg = await request('Owner organization', 201, 'POST', '/organizations', owner.token, { name: `Owner ${run}` });
+const guestOrg = await request('Guest organization', 201, 'POST', '/organizations', guest.token, { name: `Guest ${run}` });
+const a = `/organizations/${ownerOrg.id}`;
+const b = `/organizations/${guestOrg.id}`;
+const project = await request('Owner project 1', 201, 'POST', `${a}/projects`, owner.token, { name: 'Owner project 1' });
+const guestProject = await request('Guest project', 201, 'POST', `${b}/projects`, guest.token, { name: 'Guest project' });
+
+await request('Guest cannot list owner projects before joining', 404, 'GET', `${a}/projects`, guest.token);
+await request('Owner cannot read guest organization', 404, 'GET', `${b}/projects`, owner.token);
+await request('Owner project UUID under guest organization', 404, 'GET', `${b}/projects/${project.id}`, guest.token);
+
+const invitation = await request('Owner invites guest', 201, 'POST', `${a}/invitations`, owner.token,
+  { email: guest.email, role: 'member' });
+await request('Wrong account tries to accept', 404, 'POST', `${a}/invitations/accept`, owner.token, { token: invitation.token });
+const joined = await request('Guest accepts invitation', 200, 'POST', `${a}/invitations/accept`, guest.token,
+  { token: invitation.token });
+assert.deepEqual(joined, { organization_id: ownerOrg.id, user_id: guest.id, role: 'member' });
+const shared = await request('Guest lists owner projects', 200, 'GET', `${a}/projects`, guest.token);
+assert.deepEqual(shared.map(({ id }) => id), [project.id]);
+const read = await request('Guest reads owner project', 200, 'GET', `${a}/projects/${project.id}`, guest.token);
+assert.equal(read.id, project.id);
+await request('Member creation denied', 403, 'POST', `${a}/projects`, guest.token, { name: 'Denied' });
+
+const members = `${a}/members`;
+const membership = `${members}/${guest.id}`;
+await request('Member cannot list memberships', 403, 'GET', members, guest.token);
+const list = await request('Owner lists memberships', 200, 'GET', members, owner.token);
+assert.deepEqual(Object.fromEntries(list.map(({ user_id, role }) => [user_id, role])),
+  { [owner.id]: 'owner', [guest.id]: 'member' });
+const promoted = await request('Owner promotes guest', 200, 'PATCH', membership, owner.token, { role: 'admin' });
+assert.equal(promoted.role, 'admin');
+await request('Admin creates project 2 with the same token', 201, 'POST', `${a}/projects`, guest.token, { name: 'Owner project 2' });
+const demoted = await request('Owner demotes guest', 200, 'PATCH', membership, owner.token, { role: 'member' });
+assert.equal(demoted.role, 'member');
+await request('Demoted member creation denied', 403, 'POST', `${a}/projects`, guest.token, { name: 'Denied again' });
+
+const billing = await request('Owner reads Free billing', 200, 'GET', `${a}/billing`, owner.token);
+assert.deepEqual(billing, { plan: 'free', subscription_status: 'none', project_limit: 3 });
+console.log(JSON.stringify(billing));
+await request('Owner creates project 3', 201, 'POST', `${a}/projects`, owner.token, { name: 'Owner project 3' });
+await request('Free project 4 denied', 409, 'POST', `${a}/projects`, owner.token, { name: 'Over limit' });
+const atLimit = await request('Owner lists projects at Free limit', 200, 'GET', `${a}/projects`, owner.token);
+assert.equal(atLimit.length, 3);
+await request('Checkout without Stripe settings', 503, 'POST', `${a}/billing/checkout`, owner.token);
+await request('Unsigned webhook', 400, 'POST', '/billing/stripe/webhook', undefined, {});
+
+await request('Owner removes guest', 204, 'DELETE', membership, owner.token);
+await request('Removed guest loses access with the same token', 404, 'GET', `${a}/projects`, guest.token);
+await request('Removed guest cannot reuse invitation', 404, 'POST', `${a}/invitations/accept`, guest.token,
+  { token: invitation.token });
+const retained = await request('Guest still reads their own organization', 200, 'GET', `${b}/projects`, guest.token);
+assert.deepEqual(retained.map(({ id }) => id), [guestProject.id]);
+console.log(`Demo owner email ${owner.email}, organization UUID ${ownerOrg.id}`);
+'@ | node --input-type=module -
+```
+
+### Observed local output
+
+Run on 2026-12-12 with Node.js 26.7.0, PostgreSQL 17.12, and Redis 8.0.5. The commands used `npm.cmd ci` and `psql -X -v ON_ERROR_STOP=1 -d $env:DATABASE_URL -f db/schema.sql` against a fresh database. The API ran on port `3000`, with PostgreSQL at `127.0.0.1:55442` and `REDIS_URL=redis://127.0.0.1:56382/1`. `redis-cli -p 56382 CONFIG GET maxmemory-policy` in Ubuntu on WSL returned `noeviction`.
+
+```text
+owner registration: 201
+owner login: 200
+guest registration: 201
+guest login: 200
+Owner organization: 201
+Guest organization: 201
+Owner project 1: 201
+Guest project: 201
+Guest cannot list owner projects before joining: 404 Organization not found
+Owner cannot read guest organization: 404 Organization not found
+Owner project UUID under guest organization: 404 Project not found
+Owner invites guest: 201
+Wrong account tries to accept: 404 Invitation not found
+Guest accepts invitation: 200
+Guest lists owner projects: 200
+Guest reads owner project: 200
+Member creation denied: 403 Project creation requires an owner or admin
+Member cannot list memberships: 403 Membership management requires an owner
+Owner lists memberships: 200
+Owner promotes guest: 200
+Admin creates project 2 with the same token: 201
+Owner demotes guest: 200
+Demoted member creation denied: 403 Project creation requires an owner or admin
+Owner reads Free billing: 200
+{"plan":"free","subscription_status":"none","project_limit":3}
+Owner creates project 3: 201
+Free project 4 denied: 409 Organization project limit reached
+Owner lists projects at Free limit: 200
+Checkout without Stripe settings: 503 Stripe billing is unavailable
+Unsigned webhook: 400 Stripe-Signature is required
+Owner removes guest: 204
+Removed guest loses access with the same token: 404 Organization not found
+Removed guest cannot reuse invitation: 404 Invitation not found
+Guest still reads their own organization: 200
+Demo owner email <generated email>, organization UUID <generated UUID>
+```
+
+## Simulate Stripe billing and webhook delivery
+
+Run these commands from the repository root. Set `TEST_DATABASE_URL` to a dedicated local PostgreSQL test database that allows your login to create schemas. The test applies `db/schema.sql` in a new schema and removes it at the end. It registers fresh accounts and creates separate organizations there. The test starts its own loopback HTTP servers and supplies the Stripe adapter with fixture responses and locally signed event bodies. You can run it without the demo server, Redis, a Stripe account, Stripe credentials, the Stripe CLI, or a connection to Stripe.
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql://test_user:test_password@127.0.0.1:5432/saas_test'
+node --test test/postgres.test.ts
+node --test --test-name-pattern 'Stripe webhook verifies the raw bytes' test/http.test.ts
+```
+
+Replace the example database URL with the connection string for your dedicated test database. The PostgreSQL suite includes Checkout and subscription reconciliation across two API instances. The HTTP test checks signatures on the original body.
+
+### Observed simulated results
+
+| Step | Observed result |
+| --- | --- |
+| Tenant and Free limit | The other tenant received `404` on billing and Checkout. Its own billing stayed `free`/`none` with a limit of `3`. Five concurrent project creates in the billing tenant across two API instances produced three `201` and two `409` responses. |
+| Simulated Checkout | The fixture dropped the first response and the API returned `503`. Concurrent retries returned `200` with the same fixture URL and reused the same Checkout idempotency key. `checkout.session.completed` returned `204` and the fourth project still returned `409`. |
+| Local signed delivery | The raw signed body returned `204`. A modified body, stale signature, live-mode event, malformed JSON, and missing signature each returned `400`. |
+| Paid subscription and replay | Signed `invoice.paid` and `customer.subscription.updated` deliveries returned `204`. Replaying `invoice.paid` returned `204` without a second reconciliation for that event. Billing returned `200` with `{"plan":"pro","subscription_status":"active","project_limit":25}`. |
+| Failed payment, retry, and cancellation | An unpaid invoice blocked creation above the Free limit. An unavailable fixture returned `503` without recording the event, and retrying it returned `204`. An unpaid subscription and then a canceled subscription each returned Free billing with limit `3`. |
+| Replacement subscription | After an active replacement subscription was recognized, the final project count was `25`. Of 24 concurrent creation requests, 22 returned `201` and two returned `409`. |
 
 ## Try invitations locally
 
@@ -215,6 +369,8 @@ Creation returns `404` for an unregistered address and `409` for an existing mem
 | Redis integration tests | `npm run test:redis` | Set `TEST_REDIS_URL` to a dedicated Redis test database. The suite uses temporary client IPs and exercises concurrent requests across instances, shared URL budgets, expiry, and outage recovery. |
 
 In Windows PowerShell, use `npm.cmd` in place of `npm` if script execution policy blocks `npm.ps1`.
+
+The 2026-12-12 demo run passed `npm.cmd test` (20 tests), `npm.cmd run typecheck`, `npm.cmd run test:postgres` (22 tests), and `npm.cmd run test:redis` (4 tests, with `TEST_REDIS_URL=redis://127.0.0.1:56382/2`). Both simulated Stripe commands above passed as well.
 
 To rerun the PostgreSQL suite in PowerShell, replace the connection string with your test database credentials.
 
